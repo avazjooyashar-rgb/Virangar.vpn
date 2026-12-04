@@ -1,5 +1,5 @@
 # ============================================================
-# handlers_payment.py  [نسخه‌ی کامل با تایید خودکار کارت‌به‌کارت]
+# handlers_payment.py  [نسخه‌ی اصلاح‌شده: نمایش مبلغ به ریال + دکمه‌ی ارسال دستی فیش]
 # پرداخت کارت به کارت (مبلغ یکتا + تایید خودکار با پیامک بانک،
 # و در صورت آفلاین بودن گوشی: حالت دستی با عکس رسید)،
 # کیف پول، آنلاین، تأیید/رد توسط مدیر + پنل «مدیریت پرداخت‌ها»
@@ -22,7 +22,7 @@ from decorators import admin_only
 from keyboards import admin_keyboard, user_keyboard
 from datetime import datetime
 import chat_clean as cc
-from auto_confirm import prepare_card_payment
+from auto_confirm import prepare_card_payment, to_rial
 
 try:
     import qrcode
@@ -279,26 +279,38 @@ def finish_receipt_screen(internal_uid):
 
 # ============================================================
 # MANUAL PAYMENT (plan purchase) - card to card
-# حالت خودکار: مبلغ یکتا + تایید با پیامک
+# حالت خودکار: مبلغ یکتا (نمایش به ریال) + تایید با پیامک
 # حالت دستی (گوشی آفلاین یا تایید خودکار خاموش): فقط عکس رسید
 # ============================================================
-def _receipt_screen_text(plan, pay_amount, auto=False, error=None):
+def _receipt_screen_text(plan, pay_amount, auto=False, error=None, payment_id=None):
+    """
+    pay_amount همیشه به «تومان» هست.
+    در حالت خودکار مبلغ به ریال (×۱۰) نشون داده میشه چون پیامک بانک به ریاله
+    و کاربر باید همین عدد رو توی اپ بانک وارد کنه.
+    """
     card = get_setting("card_number", "")
     holder = get_setting("card_holder", "")
     text = ""
     if error:
         text += f"{error}\n\n"
     if auto:
+        rial = to_rial(pay_amount)
+        invoice = f"AC{payment_id}" if payment_id else "---"
         text += (
-            "💳 <b>پرداخت کارت به کارت</b>\n\n"
-            f"💰 مبلغ دقیق: <b>{pay_amount:,} تومان</b>\n"
-            "⚠️ <b>دقیقاً همین مبلغ</b> رو واریز کن (با همین چند تومن آخر) "
-            "تا پرداخت خودکار تأیید بشه.\n\n"
-            f"💳 شماره کارت:\n<code>{card}</code>\n\n"
+            "⚡ <b>فاکتور پرداخت کارت‌به‌کارت (تایید خودکار و آنی)</b>\n\n"
+            f"🧾 کد فاکتور: <code>{invoice}</code>\n"
+            f"🔹 مبلغ پلن: {plan['price']:,} تومان\n"
+            "────────────\n"
+            "💵 مبلغ دقیق قابل واریز به <b>ریال</b> (روی مبلغ بزنید کپی شود):\n"
+            f"👉 <code>{rial}</code> ریال 👈\n"
+            f"(معادل {pay_amount:,} تومان)\n"
+            "────────────\n"
+            "⚠️ <b>(حتماً عدد ریالی بالا را کپی کرده و عیناً در برنامه بانک وارد کنید)</b>\n\n"
+            f"💳 شماره کارت (بزنید کپی می‌شود):\n<code>{card}</code>\n\n"
             f"👤 به نام: <b>{holder or '---'}</b>\n\n"
-            "✅ بعد از واریز، تأیید خودکار انجام میشه.\n"
-            "📸 اگه تا چند دقیقه تأیید نشد، تصویر رسید رو همینجا بفرست.\n"
-            "⏰ مهلت: <b>۱۵ دقیقه</b>"
+            "⏱ مهلت واریز: <b>15 دقیقه</b>\n"
+            "✅ نیازی به ارسال عکس فیش نیست! به محض واریز مبلغ دقیق، "
+            "ظرف چند ثانیه پرداخت به‌صورت خودکار تأیید می‌شود."
         )
     else:
         text += (
@@ -312,8 +324,14 @@ def _receipt_screen_text(plan, pay_amount, auto=False, error=None):
     return text
 
 
-def _receipt_cancel_kb():
+def _receipt_cancel_kb(payment_id=None):
+    """payment_id فقط تو حالت خودکار پاس داده میشه تا دکمه‌ی «ارسال دستی فیش» اضافه بشه."""
     kb = types.InlineKeyboardMarkup()
+    if payment_id:
+        kb.add(types.InlineKeyboardButton(
+            "✏️ مبلغ را اشتباه زدم / ارسال دستی فیش",
+            callback_data=f"paymanual:{payment_id}"
+        ))
     kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data="paycancel"))
     return kb
 
@@ -369,7 +387,7 @@ def manual_payment(call):
         (user_id,), fetchone=True
     )["id"]
 
-    # مبلغ یکتا فقط وقتی که تایید خودکار روشنه و گوشی آنلاینه؛
+    # مبلغ یکتا (به تومان) فقط وقتی که تایید خودکار روشنه و گوشی آنلاینه؛
     # در غیر این صورت (یا اگه مبلغ آزاد پیدا نشد) None => حالت دستی با عکس رسید
     pay_amount = prepare_card_payment(payment_id, plan["price"])
     auto = pay_amount is not None
@@ -379,7 +397,8 @@ def manual_payment(call):
     # همون پیام روش پرداخت به صفحه‌ی کارت به کارت تبدیل میشه
     message_id = _edit(
         chat_id, call.message.message_id,
-        _receipt_screen_text(plan, pay_amount, auto=auto), _receipt_cancel_kb()
+        _receipt_screen_text(plan, pay_amount, auto=auto, payment_id=payment_id),
+        _receipt_cancel_kb(payment_id if auto else None)
     )
 
     token = uuid.uuid4().hex
@@ -401,6 +420,70 @@ def manual_payment(call):
     bot.register_next_step_handler_by_chat_id(
         chat_id, receive_plan_receipt, plan_id, username, payment_id
     )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("paymanual:"))
+def payment_switch_to_manual(call):
+    """کاربر مبلغ رو اشتباه زده یا نمی‌خواد منتظر خودکار بمونه: صفحه‌ی ارسال عکس فیش."""
+    chat_id = call.message.chat.id
+    try:
+        payment_id = int(call.data.split(":")[1])
+    except Exception:
+        bot.answer_callback_query(call.id)
+        return
+
+    payment = db_execute("SELECT * FROM payments WHERE id=?", (payment_id,), fetchone=True)
+    if not payment:
+        bot.answer_callback_query(call.id, "سفارش پیدا نشد.", show_alert=True)
+        return
+    if payment["status"] == "approved":
+        bot.answer_callback_query(call.id, "✅ پرداختت قبلاً تأیید شده.", show_alert=True)
+        return
+    if payment["status"] not in ("awaiting", "pending"):
+        bot.answer_callback_query(call.id, "این سفارش دیگر معتبر نیست.", show_alert=True)
+        return
+
+    plan = db_execute("SELECT * FROM plans WHERE id=?", (payment["plan_id"],), fetchone=True)
+    if not plan:
+        bot.answer_callback_query(call.id, "پلن پیدا نشد.", show_alert=True)
+        return
+
+    bot.answer_callback_query(call.id)
+    text = (
+        "🧾 <b>ارسال دستی فیش</b>\n\n"
+        "اگه مبلغ رو اشتباه واریز کردی یا تأیید خودکار انجام نشد، "
+        "<b>تصویر رسید واریز</b> رو همینجا بفرست تا مدیریت بررسی کنه.\n\n"
+        f"🧾 کد فاکتور: <code>AC{payment_id}</code>\n"
+        f"💰 مبلغ پلن: {plan['price']:,} تومان\n"
+        "⏰ مهلت: <b>۱۵ دقیقه</b>"
+    )
+    _edit(chat_id, call.message.message_id, text, _receipt_cancel_kb())
+
+    # اگه به هر دلیلی انتظار رسید فعال نبود، دوباره فعالش کن
+    wait = _receipt_wait.get(chat_id)
+    if not wait or wait.get("payment_id") != payment_id:
+        token = uuid.uuid4().hex
+        timer = threading.Timer(
+            RECEIPT_TIMEOUT_SECONDS, _expire_receipt_wait, args=(chat_id, token)
+        )
+        timer.daemon = True
+        old = _cancel_receipt_wait(chat_id)
+        with _wait_lock:
+            _receipt_wait[chat_id] = {
+                "token": token,
+                "message_id": call.message.message_id,
+                "timer": timer,
+                "plan_id": payment["plan_id"],
+                "username": payment["custom_username"] if "custom_username" in payment.keys() else None,
+                "payment_id": payment_id,
+            }
+        timer.start()
+        bot.register_next_step_handler_by_chat_id(
+            chat_id, receive_plan_receipt,
+            payment["plan_id"],
+            payment["custom_username"] if "custom_username" in payment.keys() else None,
+            payment_id
+        )
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "paycancel")
@@ -461,9 +544,10 @@ def receive_plan_receipt(message, plan_id, username, payment_id):
             chat_id, screen_id,
             _receipt_screen_text(
                 plan, unique or payment["amount"], auto=bool(unique),
-                error="❌ <b>لطفاً تصویر رسید را ارسال کن.</b>"
+                error="❌ <b>لطفاً تصویر رسید را ارسال کن.</b>",
+                payment_id=payment_id
             ),
-            _receipt_cancel_kb()
+            _receipt_cancel_kb(payment_id if unique else None)
         )
         bot.register_next_step_handler_by_chat_id(
             chat_id, receive_plan_receipt, plan_id, username, payment_id
@@ -821,7 +905,8 @@ def payment_detail(call):
 
     unique_line = ""
     if _unique_of(payment):
-        unique_line = f"🎯 مبلغ یکتای واریزی: {payment['unique_amount']:,} تومان\n"
+        u = payment["unique_amount"]
+        unique_line = f"🎯 مبلغ یکتای واریزی: {u:,} تومان ({to_rial(u):,} ریال)\n"
 
     text = (
         "💳 <b>جزئیات پرداخت</b>\n\n"
