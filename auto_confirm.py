@@ -14,8 +14,13 @@
 #   1) موقع بالا آمدن ربات، قبل از infinity_polling:  start_sms_server()
 #   2) توی فلوی خرید کارت‌به‌کارت:  amount = prepare_card_payment(payment_id, base_toman)
 #        - None  => حالت دستی (عکس فیش)
-#        - عدد   => همین مبلغ دقیق رو به کاربر نشون بده
+#        - عدد   => مبلغ یکتا به «تومان» (به کاربر باید به «ریال» = عدد×۱۰ نشون داده بشه)
 #   3) ادمین با دستور /autocard پنل روشن/خاموش رو می‌بینه
+#
+# تغییرات این نسخه:
+#   - to_rial(): تبدیل مبلغ یکتا به ریال برای نمایش به کاربر
+#   - UNIQUE_MAX: بازه‌ی عدد یکتا قابل تنظیم (پیش‌فرض ۱ تا ۹۹ تومان)
+#   - پارس پیامک تحمل‌پذیرتر (فرمت «+مبلغ» یا «واریز ... مبلغ»)
 # ============================================================
 import hashlib
 import hmac
@@ -39,6 +44,7 @@ SMS_TOKEN = os.environ.get("SMS_TOKEN", "")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
 
 WINDOW_MIN = 20            # عمر یک مبلغ یکتا (دقیقه)
+UNIQUE_MAX = 99            # عدد یکتا بین ۱ تا این مقدار (تومان) به مبلغ اضافه میشه
 HEARTBEAT_TIMEOUT = 600    # اگه این‌قدر ثانیه پینگ نیومد => گوشی آفلاین
 DUP_WINDOW_SEC = 24 * 3600  # پیامک بانک ساعت و مانده داره، پس متن عینا تکراری = ارسال دوباره
 TS_FMT = "%Y-%m-%d %H:%M:%S"
@@ -47,6 +53,11 @@ _proc_lock = threading.Lock()     # پردازش پیامک‌ها پشت سر �
 _amount_lock = threading.Lock()   # تخصیص مبلغ یکتا (جلوگیری از مبلغ تکراری)
 _last_ping = 0.0
 _server_started = False
+
+
+def to_rial(toman):
+    """مبلغ تومان => ریال (چیزی که کاربر باید توی اپ بانک وارد کنه)."""
+    return int(toman) * 10
 
 
 # ------------------------------------------------------------
@@ -130,11 +141,14 @@ def _recent_open_rows():
 
 
 def assign_unique_amount(payment_id, base_toman):
-    """base + عدد ۱ تا ۹۹ که با هیچ پرداخت باز دیگه‌ای برابر نباشه؛
-    مبلغ رو توی همین payment ذخیره می‌کنه و برمی‌گردونه."""
+    """base + عدد ۱ تا UNIQUE_MAX که با هیچ پرداخت باز دیگه‌ای برابر نباشه؛
+    مبلغ رو توی همین payment ذخیره می‌کنه و برمی‌گردونه (به تومان)."""
     with _amount_lock:
         used = {r["unique_amount"] for r in _recent_open_rows() if r["id"] != payment_id}
-        free = [base_toman + i for i in range(1, 100) if base_toman + i not in used]
+        free = [
+            base_toman + i for i in range(1, UNIQUE_MAX + 1)
+            if base_toman + i not in used
+        ]
         if not free:
             return None
         amount = random.choice(free)
@@ -147,7 +161,7 @@ def assign_unique_amount(payment_id, base_toman):
 def prepare_card_payment(payment_id, base_toman):
     """توی فلوی خرید صدا بزن.
     None  => تایید خودکار فعال نیست، برو سراغ حالت دستی (عکس فیش)
-    عدد   => مبلغ دقیقی که باید به کاربر نشون داده بشه (تومان)"""
+    عدد   => مبلغ یکتا به تومان (برای نمایش به کاربر × ۱۰ = ریال)"""
     if not is_auto_active():
         return None
     return assign_unique_amount(payment_id, base_toman)
@@ -161,7 +175,12 @@ def find_open_payment(amount_toman):
 # ------------------------------------------------------------
 # پارس پیامک
 # ------------------------------------------------------------
-_DEPOSIT_RE = re.compile(r"^\s*(?:\+([\d,]+)|([\d,]+)\+)\s*$", re.MULTILINE)
+# فرمت ۱: خطِ «+95,006,640» یا «95,006,640+»
+# فرمت ۲: «واریز ... 95,006,640» (فقط اگه فرمت ۱ پیدا نشد)
+_DEPOSIT_RES = [
+    re.compile(r"^\s*(?:\+\s*([\d,]+)|([\d,]+)\s*\+)\s*$", re.MULTILINE),
+    re.compile(r"(?:واریز|deposit)\D{0,25}?([\d,]{4,})", re.IGNORECASE),
+]
 
 
 # ارقام فارسی/عربی و جداکننده‌های هزارگان => انگلیسی
@@ -169,17 +188,23 @@ _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٬،", "0123456
 
 
 def parse_deposit(msg):
-    """مبلغ واریز به تومان یا None."""
+    """مبلغ واریز به تومان یا None. (پیامک بانک به ریاله)"""
     msg = msg.translate(_DIGITS)
     if not BANK_ACCOUNT or BANK_SENDER not in msg or BANK_ACCOUNT not in msg:
         return None
-    m = _DEPOSIT_RE.search(msg)
-    if not m:
-        return None
-    rial = int((m.group(1) or m.group(2)).replace(",", ""))
-    if rial % 10:
-        return None
-    return rial // 10
+    for rx in _DEPOSIT_RES:
+        m = rx.search(msg)
+        if not m:
+            continue
+        raw = next((g for g in m.groups() if g), None)
+        digits = (raw or "").replace(",", "")
+        if not digits.isdigit():
+            continue
+        rial = int(digits)
+        if rial % 10:
+            return None
+        return rial // 10
+    return None
 
 
 def _notify_admin(text):
@@ -215,8 +240,8 @@ def process_sms(msg):
         payment = find_open_payment(amount)
         if not payment:
             _notify_admin(
-                f"⚠️ واریز {amount:,} تومان رسید ولی سفارش مطابق پیدا نشد "
-                f"(یا بیش از یکی بود). دستی بررسی کن."
+                f"⚠️ واریز {amount:,} تومان ({to_rial(amount):,} ریال) رسید ولی "
+                f"سفارش مطابق پیدا نشد (یا بیش از یکی بود). دستی بررسی کن."
             )
             return {"ok": False, "why": "no match"}
 
