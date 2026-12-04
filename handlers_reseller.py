@@ -1,7 +1,8 @@
 # ============================================================
-# handlers_reseller.py  [نسخه‌ی v3]
+# handlers_reseller.py  [نسخه‌ی v3 + تایید خودکار کارت‌به‌کارت]
 # پنل نمایندگی از دید کاربر:
-#   - خرید حجم نمایندگی (کارت به کارت، نیاز به تأیید ادمین)
+#   - خرید حجم نمایندگی (کارت به کارت: خودکار با پیامک بانک، یا
+#     دستی با عکس رسید + تأیید ادمین وقتی گوشی آفلاینه)
 #   - پنل‌های من = استخرهای حجمی که در هر پنل داره
 #   - ساخت سرویس برای مشتری (نام / حجم / مدت / دستگاه + QR کد)
 #   - کاربران من = لیست سرویس‌هایی که برای مشتری‌هاش ساخته
@@ -40,6 +41,7 @@ from pasarguard_api import (
     pasarguard_delete_service,
     pasarguard_get_user_usage,
 )
+from auto_confirm import prepare_card_payment
 import chat_clean as cc
 import reseller_billing
 
@@ -197,6 +199,16 @@ def _send_qr(chat_id, link, username):
     _send_qr_message(chat_id, link, caption)
 
 
+def _unique_of(payment):
+    """مبلغ یکتای پرداخت (اگه ستونش هست و مقدار داره)، وگرنه None."""
+    try:
+        if "unique_amount" in payment.keys():
+            return payment["unique_amount"]
+    except Exception:
+        pass
+    return None
+
+
 # ============================================================
 # MAIN MENU
 # ============================================================
@@ -327,7 +339,7 @@ def resplan_detail(call):
     bot.answer_callback_query(call.id)
 
 
-def _start_payment(chat_id, message_id, back_cb, volume_gb, price, reseller_plan_id):
+def _start_payment(chat_id, message_id, back_cb, volume_gb, price, reseller_plan_id, telegram_id):
     card = get_setting("card_number", "")
     holder = get_setting("card_holder", "")
 
@@ -338,18 +350,52 @@ def _start_payment(chat_id, message_id, back_cb, volume_gb, price, reseller_plan
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("🔙 انصراف", callback_data=back_cb))
 
-    render(
-        chat_id,
-        f"📦 حجم: <b>{_fmt_gb(volume_gb)} GB</b>\n"
-        f"💳 مبلغ <b>{price:,} تومان</b> رو به کارت زیر انتقال بده:\n\n"
-        f"<code>{card}</code>\n"
-        f"👤 {holder or '---'}\n\n"
-        "بعد از انتقال، تصویر رسید رو همینجا بفرست.",
-        kb,
-        message_id
+    # هر انتظار قبلیِ این کاربر برای خرید نمایندگی منقضی بشه (مبلغ یکتاش آزاد میشه)
+    user_id = internal_user_id(telegram_id)
+    db_execute(
+        "UPDATE payments SET status='expired', updated_at=? "
+        "WHERE user_id=? AND status='awaiting' AND type='reseller'",
+        (now(), user_id)
     )
+    db_execute("""
+    INSERT INTO payments
+    (user_id, plan_id, amount, method,
+     type, reseller_plan_id, reseller_volume_gb,
+     status, created_at, updated_at)
+    VALUES (?, NULL, ?, 'manual', 'reseller', ?, ?, 'awaiting', ?, ?)
+    """, (user_id, price, reseller_plan_id, volume_gb, now(), now()))
+    payment_id = db_execute(
+        "SELECT id FROM payments WHERE user_id=? AND status='awaiting' "
+        "AND type='reseller' ORDER BY id DESC LIMIT 1",
+        (user_id,), fetchone=True
+    )["id"]
+
+    # None => گوشی آفلاین / تایید خودکار خاموش / مبلغ آزاد نمونده => حالت دستی
+    pay_amount = prepare_card_payment(payment_id, price)
+
+    if pay_amount is not None:
+        text = (
+            f"📦 حجم: <b>{_fmt_gb(volume_gb)} GB</b>\n"
+            f"💳 مبلغ دقیق: <b>{pay_amount:,} تومان</b>\n"
+            "⚠️ <b>دقیقاً همین مبلغ</b> (با چند تومن آخرش) رو به کارت زیر انتقال بده "
+            "تا خودکار تأیید بشه:\n\n"
+            f"<code>{card}</code>\n"
+            f"👤 {holder or '---'}\n\n"
+            "✅ بعد از واریز، تأیید خودکار انجام میشه.\n"
+            "📸 اگه تا چند دقیقه تأیید نشد، تصویر رسید رو همینجا بفرست."
+        )
+    else:
+        text = (
+            f"📦 حجم: <b>{_fmt_gb(volume_gb)} GB</b>\n"
+            f"💳 مبلغ <b>{price:,} تومان</b> رو به کارت زیر انتقال بده:\n\n"
+            f"<code>{card}</code>\n"
+            f"👤 {holder or '---'}\n\n"
+            "بعد از انتقال، تصویر رسید رو همینجا بفرست."
+        )
+
+    render(chat_id, text, kb, message_id)
     bot.register_next_step_handler_by_chat_id(
-        chat_id, respay_receipt, reseller_plan_id, volume_gb, price, back_cb
+        chat_id, respay_receipt, reseller_plan_id, volume_gb, price, back_cb, payment_id
     )
 
 
@@ -362,11 +408,13 @@ def respaytier_start(call):
         return
 
     bot.answer_callback_query(call.id)
+    bot.clear_step_handler_by_chat_id(call.message.chat.id)
     _start_payment(
         call.message.chat.id, call.message.message_id,
         back_cb=f"resplan:{tier['plan_id']}",
         volume_gb=tier["volume_gb"], price=tier["price"],
-        reseller_plan_id=tier["plan_id"]
+        reseller_plan_id=tier["plan_id"],
+        telegram_id=call.from_user.id
     )
 
 
@@ -460,14 +508,16 @@ def rescustomvol_go(call):
 
     price = round(amount * plan["price_per_gb"])
     bot.answer_callback_query(call.id)
+    bot.clear_step_handler_by_chat_id(call.message.chat.id)
     _start_payment(
         call.message.chat.id, call.message.message_id,
         back_cb=f"resplan:{plan_id}",
-        volume_gb=amount, price=price, reseller_plan_id=plan_id
+        volume_gb=amount, price=price, reseller_plan_id=plan_id,
+        telegram_id=call.from_user.id
     )
 
 
-def respay_receipt(message, reseller_plan_id, volume_gb, price, back_cb):
+def respay_receipt(message, reseller_plan_id, volume_gb, price, back_cb, payment_id):
     chat_id = message.chat.id
     cc.drop(message)
 
@@ -477,29 +527,48 @@ def respay_receipt(message, reseller_plan_id, volume_gb, price, back_cb):
     if not message.photo:
         _edit_screen(chat_id, "❌ فقط تصویر رسید رو بفرست.", kb)
         bot.register_next_step_handler_by_chat_id(
-            chat_id, respay_receipt, reseller_plan_id, volume_gb, price, back_cb
+            chat_id, respay_receipt, reseller_plan_id, volume_gb, price, back_cb, payment_id
         )
         return
 
     user_id = internal_user_id(message.from_user.id)
     file_id = message.photo[-1].file_id
 
-    db_execute("""
-    INSERT INTO payments
-    (user_id, plan_id, amount, method,
-     receipt_file_id, receipt_type,
-     type, reseller_plan_id, reseller_volume_gb,
-     status, created_at, updated_at)
-    VALUES (?, NULL, ?, 'manual', ?, 'photo',
-            'reseller', ?, ?, 'pending', ?, ?)
-    """, (
-        user_id, price, file_id, reseller_plan_id, volume_gb, now(), now()
-    ))
-
     ok_kb = types.InlineKeyboardMarkup()
     ok_kb.add(types.InlineKeyboardButton("🔙 بازگشت به پنل نمایندگی", callback_data="res_menu"))
 
-    _edit_screen(chat_id, "✅ رسید ثبت شد.\n\n⏳ بعد از تأیید مدیریت، حجم به استخرت اضافه میشه.", ok_kb)
+    payment = db_execute("SELECT * FROM payments WHERE id=?", (payment_id,), fetchone=True)
+    if not payment or payment["user_id"] != user_id:
+        _edit_screen(chat_id, "❌ این درخواست دیگر معتبر نیست. دوباره از اول شروع کن.", ok_kb)
+        return
+    if payment["status"] == "approved":
+        _edit_screen(chat_id, "✅ پرداختت قبلاً تأیید شده.", ok_kb)
+        return
+
+    db_execute(
+        "UPDATE payments SET receipt_file_id=?, receipt_type='photo', "
+        "status='pending', updated_at=? WHERE id=? AND status='awaiting'",
+        (file_id, now(), payment_id)
+    )
+
+    # اگه همین لحظه خودکار تأیید شد یا درخواست منقضی شده بود، پیام اشتباه نشون ندیم
+    fresh = db_execute("SELECT * FROM payments WHERE id=?", (payment_id,), fetchone=True)
+    if not fresh or fresh["status"] != "pending":
+        if fresh and fresh["status"] == "approved":
+            return  # پیام «خرید تأیید شد» جداگانه برای کاربر فرستاده میشه
+        _edit_screen(chat_id, "❌ این درخواست دیگر معتبر نیست. دوباره از اول شروع کن.", ok_kb)
+        return
+
+    if _unique_of(fresh):
+        text = (
+            "✅ رسید ثبت شد.\n\n"
+            "⏳ اگه واریز با مبلغ دقیق انجام شده باشه خودکار تأیید میشه و حجم به استخرت اضافه میشه؛ "
+            "وگرنه منتظر تأیید مدیریت باش."
+        )
+    else:
+        text = "✅ رسید ثبت شد.\n\n⏳ بعد از تأیید مدیریت، حجم به استخرت اضافه میشه."
+
+    _edit_screen(chat_id, text, ok_kb)
 
 
 # ============================================================
@@ -508,11 +577,11 @@ def respay_receipt(message, reseller_plan_id, volume_gb, price, back_cb):
 
 def apply_reseller_topup(payment):
     """
-    بعد از تأیید ادمین: حجمِ خریداری‌شده به استخر نماینده تو همون پنل
-    اضافه میشه (اگه استخری نباشه، ساخته میشه).
-    توجه: جلوگیری از تأیید دوباره‌ی یک پرداخت (idempotency) باید تو
-    handlers_payment.py انجام بشه (وضعیت payment رو قبل از صدا زدن
-    این تابع از pending عوض کن).
+    بعد از تأیید (ادمین یا خودکار): حجمِ خریداری‌شده به استخر نماینده
+    تو همون پنل اضافه میشه (اگه استخری نباشه، ساخته میشه).
+    توجه: جلوگیری از تأیید دوباره‌ی یک پرداخت (idempotency) تو
+    handlers_payment.py انجام میشه (قفل + چک وضعیت قبل از صدا زدن
+    این تابع).
     """
     reseller_plan_id = payment["reseller_plan_id"] if "reseller_plan_id" in payment.keys() else None
     if not reseller_plan_id:
