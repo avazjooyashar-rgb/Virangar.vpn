@@ -8,6 +8,7 @@
 #   export PUBLIC_BASE_URL="https://your-domain.com"   (آدرس عمومی پشت nginx/HTTPS)
 #   export BANK_ACCOUNT="شماره حسابی که توی پیامک بانک میاد"
 #   export BANK_SENDER="ResalatBank"                   (اختیاری، پیش‌فرض همینه)
+#   export SMS_PORT="8765"                             (اختیاری؛ پورت داخلی سرور پیامک، پیش‌فرض ۸۷۶۵)
 #
 # استفاده:
 #   1) موقع بالا آمدن ربات، قبل از infinity_polling:  start_sms_server()
@@ -350,8 +351,9 @@ def register_admin_handlers():
 # ------------------------------------------------------------
 # FastAPI
 # ------------------------------------------------------------
-def start_sms_server(host="127.0.0.1", port=8000):
+def start_sms_server(host="127.0.0.1", port=None):
     global _server_started
+    port = port or int(os.environ.get("SMS_PORT", "8765"))
     if _server_started:
         return
     _server_started = True
