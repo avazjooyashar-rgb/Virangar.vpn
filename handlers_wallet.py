@@ -1,6 +1,7 @@
 # ============================================================
 # handlers_wallet.py  [نسخه‌ی کامل با تایید خودکار شارژ]
-# کیف پول: نمایش موجودی، شارژ (مبلغ یکتا + تایید خودکار)، تاریخچه تراکنش
+# کیف پول: نمایش موجودی، شارژ (مبلغ یکتا + تایید خودکار با پیامک،
+# و در صورت آفلاین بودن گوشی: حالت دستی با عکس رسید)، تاریخچه تراکنش
 # ============================================================
 
 from telebot import types
@@ -10,8 +11,18 @@ from database import db_execute, get_setting, now
 from models import get_user, internal_user_id
 from handlers_payment import notify_admin_payment
 from keyboards import user_keyboard
-from auto_confirm import make_unique_amount
+from auto_confirm import prepare_card_payment
 import chat_clean as cc
+
+
+def _unique_of(payment):
+    """مبلغ یکتای پرداخت (اگه ستونش هست و مقدار داره)، وگرنه None."""
+    try:
+        if "unique_amount" in payment.keys():
+            return payment["unique_amount"]
+    except Exception:
+        pass
+    return None
 
 
 @bot.message_handler(func=lambda m: m.text == "💰 کیف پول")
@@ -97,7 +108,8 @@ def wallet_amount(message):
     screen_id = cc.get_screen(chat_id)
 
     try:
-        amount = int((message.text or "").replace(",", "").replace(" ", ""))
+        raw = (message.text or "").replace(",", "").replace("٬", "").replace("،", "").replace(" ", "")
+        amount = int(raw)
         if amount <= 0:
             raise ValueError
     except ValueError:
@@ -112,14 +124,9 @@ def wallet_amount(message):
         _show(chat_id, screen_id, "❌ پرداخت کارت به کارت تنظیم نشده.", kb)
         return
 
-    pay_amount = make_unique_amount(amount)
-    if pay_amount is None:
-        _show(chat_id, screen_id, "فعلاً شلوغه، چند دقیقه دیگه دوباره تلاش کن.", kb)
-        return
-
     user_id = internal_user_id(message.from_user.id)
 
-    # درخواست‌های در انتظارِ قبلیِ شارژ همین کاربر منقضی بشن
+    # درخواست‌های در انتظارِ قبلیِ شارژ همین کاربر منقضی بشن (مبلغ یکتاشون آزاد میشه)
     db_execute(
         "UPDATE payments SET status='expired', updated_at=? "
         "WHERE user_id=? AND method='wallet' AND status='awaiting'",
@@ -127,25 +134,39 @@ def wallet_amount(message):
     )
     db_execute("""
     INSERT INTO payments
-    (user_id, plan_id, amount, unique_amount, method,
+    (user_id, plan_id, amount, method,
      status, created_at, updated_at)
-    VALUES (?, NULL, ?, ?, 'wallet', 'awaiting', ?, ?)
-    """, (user_id, amount, pay_amount, now(), now()))
+    VALUES (?, NULL, ?, 'wallet', 'awaiting', ?, ?)
+    """, (user_id, amount, now(), now()))
     payment_id = db_execute(
         "SELECT id FROM payments WHERE user_id=? AND method='wallet' "
         "AND status='awaiting' ORDER BY id DESC LIMIT 1",
         (user_id,), fetchone=True
     )["id"]
 
-    text = (
-        f"💳 مبلغ دقیق: <b>{pay_amount:,} تومان</b>\n"
-        "⚠️ <b>دقیقاً همین مبلغ</b> (با چند تومن آخرش) رو به کارت زیر واریز کن؛ "
-        f"خودکار تأیید میشه و <b>{amount:,} تومان</b> به کیف پولت اضافه میشه.\n\n"
-        f"<code>{card}</code>\n"
-        f"👤 {holder}\n\n"
-        "📸 اگه تا چند دقیقه تأیید نشد، تصویر رسید رو همینجا بفرست.\n"
-        "⏰ مهلت: <b>۱۵ دقیقه</b>"
-    )
+    # مبلغ یکتا فقط وقتی که تایید خودکار روشنه و گوشی آنلاینه؛
+    # در غیر این صورت (یا اگه مبلغ آزاد پیدا نشد) None => حالت دستی با عکس رسید
+    pay_amount = prepare_card_payment(payment_id, amount)
+
+    if pay_amount is not None:
+        text = (
+            f"💳 مبلغ دقیق: <b>{pay_amount:,} تومان</b>\n"
+            "⚠️ <b>دقیقاً همین مبلغ</b> (با چند تومن آخرش) رو به کارت زیر واریز کن؛ "
+            f"خودکار تأیید میشه و <b>{amount:,} تومان</b> به کیف پولت اضافه میشه.\n\n"
+            f"<code>{card}</code>\n"
+            f"👤 {holder}\n\n"
+            "📸 اگه تا چند دقیقه تأیید نشد، تصویر رسید رو همینجا بفرست.\n"
+            "⏰ مهلت: <b>۱۵ دقیقه</b>"
+        )
+    else:
+        text = (
+            f"💳 مبلغ: <b>{amount:,} تومان</b>\n"
+            "این مبلغ رو به کارت زیر واریز کن:\n\n"
+            f"<code>{card}</code>\n"
+            f"👤 {holder}\n\n"
+            f"📸 بعد از واریز، تصویر رسید رو همینجا بفرست تا مدیریت بررسی کنه "
+            f"و <b>{amount:,} تومان</b> به کیف پولت اضافه بشه."
+        )
     _show(chat_id, screen_id, text, kb)
 
     bot.register_next_step_handler_by_chat_id(chat_id, wallet_receipt, amount, payment_id)
@@ -160,7 +181,10 @@ def wallet_receipt(message, amount, payment_id):
     screen_id = cc.get_screen(chat_id)
 
     payment = db_execute("SELECT * FROM payments WHERE id=?", (payment_id,), fetchone=True)
-    if payment and payment["status"] == "approved":
+    if not payment:
+        _show(chat_id, screen_id, "❌ این درخواست دیگر معتبر نیست.", kb)
+        return
+    if payment["status"] == "approved":
         _show(chat_id, screen_id, "✅ شارژ کیف پولت قبلاً تأیید شده.", kb)
         return
 
@@ -175,19 +199,31 @@ def wallet_receipt(message, amount, payment_id):
         (message.photo[-1].file_id, now(), payment_id)
     )
 
+    # اگه همین لحظه خودکار تأیید شد یا درخواست منقضی شده بود، پیام اشتباه نشون ندیم
     payment = db_execute("SELECT * FROM payments WHERE id=?", (payment_id,), fetchone=True)
-    if payment:
-        notify_admin_payment(payment)
+    if not payment or payment["status"] != "pending":
+        if payment and payment["status"] == "approved":
+            return  # پیام «شارژ شد» جداگانه برای کاربر فرستاده میشه
+        _show(chat_id, screen_id, "❌ این درخواست دیگر معتبر نیست.", kb)
+        return
+
+    notify_admin_payment(payment)
+
+    if _unique_of(payment):
+        done_text = (
+            "✅ رسید شارژ کیف پول ثبت شد.\n\n"
+            "⏳ اگه واریز با مبلغ دقیق انجام شده باشه خودکار تأیید میشه، "
+            "وگرنه منتظر تأیید مدیریت باشید."
+        )
+    else:
+        done_text = (
+            "✅ رسید شارژ کیف پول ثبت شد.\n\n"
+            "⏳ منتظر تأیید مدیریت باشید."
+        )
 
     ok_kb = types.InlineKeyboardMarkup()
     ok_kb.add(types.InlineKeyboardButton("🔙 بازگشت به کیف پول", callback_data="wallet:menu"))
-    _show(
-        chat_id, screen_id,
-        "✅ رسید شارژ کیف پول ثبت شد.\n\n"
-        "⏳ اگه واریز با مبلغ دقیق انجام شده باشه خودکار تأیید میشه، "
-        "وگرنه منتظر تأیید مدیریت باشید.",
-        ok_kb
-    )
+    _show(chat_id, screen_id, done_text, ok_kb)
 
 
 def _build_transaction_entries(user_id):
