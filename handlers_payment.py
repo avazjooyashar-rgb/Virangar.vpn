@@ -1,6 +1,7 @@
 # ============================================================
 # handlers_payment.py  [نسخه‌ی کامل با تایید خودکار کارت‌به‌کارت]
-# پرداخت کارت به کارت (مبلغ یکتا + تایید خودکار با پیامک بانک)،
+# پرداخت کارت به کارت (مبلغ یکتا + تایید خودکار با پیامک بانک،
+# و در صورت آفلاین بودن گوشی: حالت دستی با عکس رسید)،
 # کیف پول، آنلاین، تأیید/رد توسط مدیر + پنل «مدیریت پرداخت‌ها»
 #
 # نیازمندی: pip install "qrcode[pil]" fastapi uvicorn
@@ -21,7 +22,7 @@ from decorators import admin_only
 from keyboards import admin_keyboard, user_keyboard
 from datetime import datetime
 import chat_clean as cc
-from auto_confirm import make_unique_amount
+from auto_confirm import prepare_card_payment
 
 try:
     import qrcode
@@ -30,6 +31,7 @@ except ImportError:  # اگه نصب نبود، لینک فقط به‌صورت 
 
 PAGE_SIZE = 5  # تعداد پرداخت در هر صفحه لیست مدیریت
 RECEIPT_TIMEOUT_SECONDS = 15 * 60  # مهلت ارسال رسید کارت به کارت
+_TS_FMT = "%Y-%m-%d %H:%M:%S"
 
 # chat_id -> {"token", "message_id", "timer", "plan_id", "username", "payment_id"}
 _receipt_wait = {}
@@ -49,13 +51,31 @@ def notify_admin_payment(payment):
 # ============================================================
 # HELPERS
 # ============================================================
+def _now_dt():
+    """زمان فعلی با همون ساعتی که now() دیتابیس می‌نویسه (UTC یا ایران، فرقی نداره)."""
+    try:
+        return datetime.strptime(now(), _TS_FMT)
+    except Exception:
+        return datetime.utcnow()
+
+
+def _unique_of(payment):
+    """مبلغ یکتای پرداخت (اگه ستونش هست و مقدار داره)، وگرنه None."""
+    try:
+        if "unique_amount" in payment.keys():
+            return payment["unique_amount"]
+    except Exception:
+        pass
+    return None
+
+
 def _relative_time(dt_str):
     """تبدیل تاریخ ذخیره‌شده به زمان نسبی مثل '۲ ساعت پیش'."""
     try:
-        dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+        dt = datetime.strptime(dt_str, _TS_FMT)
     except Exception:
         return dt_str
-    diff = datetime.utcnow() - dt
+    diff = _now_dt() - dt
     seconds = diff.total_seconds()
     if seconds < 60:
         return "چند لحظه پیش"
@@ -259,24 +279,36 @@ def finish_receipt_screen(internal_uid):
 
 # ============================================================
 # MANUAL PAYMENT (plan purchase) - card to card
+# حالت خودکار: مبلغ یکتا + تایید با پیامک
+# حالت دستی (گوشی آفلاین یا تایید خودکار خاموش): فقط عکس رسید
 # ============================================================
-def _receipt_screen_text(plan, pay_amount, error=None):
+def _receipt_screen_text(plan, pay_amount, auto=False, error=None):
     card = get_setting("card_number", "")
     holder = get_setting("card_holder", "")
     text = ""
     if error:
         text += f"{error}\n\n"
-    text += (
-        "💳 <b>پرداخت کارت به کارت</b>\n\n"
-        f"💰 مبلغ دقیق: <b>{pay_amount:,} تومان</b>\n"
-        "⚠️ <b>دقیقاً همین مبلغ</b> رو واریز کن (با همین چند تومن آخر) "
-        "تا پرداخت خودکار تأیید بشه.\n\n"
-        f"💳 شماره کارت:\n<code>{card}</code>\n\n"
-        f"👤 به نام: <b>{holder or '---'}</b>\n\n"
-        "✅ بعد از واریز، تأیید خودکار انجام میشه.\n"
-        "📸 اگه تا چند دقیقه تأیید نشد، تصویر رسید رو همینجا بفرست.\n"
-        "⏰ مهلت: <b>۱۵ دقیقه</b>"
-    )
+    if auto:
+        text += (
+            "💳 <b>پرداخت کارت به کارت</b>\n\n"
+            f"💰 مبلغ دقیق: <b>{pay_amount:,} تومان</b>\n"
+            "⚠️ <b>دقیقاً همین مبلغ</b> رو واریز کن (با همین چند تومن آخر) "
+            "تا پرداخت خودکار تأیید بشه.\n\n"
+            f"💳 شماره کارت:\n<code>{card}</code>\n\n"
+            f"👤 به نام: <b>{holder or '---'}</b>\n\n"
+            "✅ بعد از واریز، تأیید خودکار انجام میشه.\n"
+            "📸 اگه تا چند دقیقه تأیید نشد، تصویر رسید رو همینجا بفرست.\n"
+            "⏰ مهلت: <b>۱۵ دقیقه</b>"
+        )
+    else:
+        text += (
+            "💳 <b>پرداخت کارت به کارت</b>\n\n"
+            f"💰 مبلغ: <b>{pay_amount:,} تومان</b>\n\n"
+            f"💳 شماره کارت:\n<code>{card}</code>\n\n"
+            f"👤 به نام: <b>{holder or '---'}</b>\n\n"
+            "📸 بعد از واریز، تصویر رسید رو همینجا بفرست تا مدیریت بررسی کنه.\n"
+            "⏰ مهلت: <b>۱۵ دقیقه</b>"
+        )
     return text
 
 
@@ -310,22 +342,13 @@ def manual_payment(call):
         return
 
     chat_id = call.message.chat.id
-
-    # مبلغ یکتا
-    pay_amount = make_unique_amount(plan["price"])
-    if pay_amount is None:
-        bot.answer_callback_query(
-            call.id, "فعلاً شلوغه، چند دقیقه دیگه دوباره تلاش کن.", show_alert=True
-        )
-        return
-
     bot.answer_callback_query(call.id)
 
     # هر انتظار قبلی (اگه بود) لغو بشه
     _cancel_receipt_wait(chat_id)
     bot.clear_step_handler_by_chat_id(chat_id)
 
-    # پرداخت‌های در انتظارِ قبلیِ همین کاربر منقضی بشن، بعد پرداخت جدید ثبت میشه
+    # پرداخت‌های در انتظارِ قبلیِ همین کاربر منقضی بشن (مبلغ یکتاشون آزاد میشه)
     user_id = internal_user_id(call.from_user.id)
     db_execute(
         "UPDATE payments SET status='expired', updated_at=? "
@@ -334,11 +357,11 @@ def manual_payment(call):
     )
     db_execute("""
     INSERT INTO payments
-    (user_id, plan_id, amount, unique_amount, method,
+    (user_id, plan_id, amount, method,
      custom_username, status, created_at, updated_at)
-    VALUES (?, ?, ?, ?, 'manual', ?, 'awaiting', ?, ?)
+    VALUES (?, ?, ?, 'manual', ?, 'awaiting', ?, ?)
     """, (
-        user_id, plan_id, plan["price"], pay_amount, username, now(), now()
+        user_id, plan_id, plan["price"], username, now(), now()
     ))
     payment_id = db_execute(
         "SELECT id FROM payments WHERE user_id=? AND status='awaiting' "
@@ -346,10 +369,17 @@ def manual_payment(call):
         (user_id,), fetchone=True
     )["id"]
 
+    # مبلغ یکتا فقط وقتی که تایید خودکار روشنه و گوشی آنلاینه؛
+    # در غیر این صورت (یا اگه مبلغ آزاد پیدا نشد) None => حالت دستی با عکس رسید
+    pay_amount = prepare_card_payment(payment_id, plan["price"])
+    auto = pay_amount is not None
+    if not auto:
+        pay_amount = plan["price"]
+
     # همون پیام روش پرداخت به صفحه‌ی کارت به کارت تبدیل میشه
     message_id = _edit(
         chat_id, call.message.message_id,
-        _receipt_screen_text(plan, pay_amount), _receipt_cancel_kb()
+        _receipt_screen_text(plan, pay_amount, auto=auto), _receipt_cancel_kb()
     )
 
     token = uuid.uuid4().hex
@@ -426,10 +456,11 @@ def receive_plan_receipt(message, plan_id, username, payment_id):
         return
 
     if not message.photo:
+        unique = _unique_of(payment)
         _edit(
             chat_id, screen_id,
             _receipt_screen_text(
-                plan, payment["unique_amount"] or payment["amount"],
+                plan, unique or payment["amount"], auto=bool(unique),
                 error="❌ <b>لطفاً تصویر رسید را ارسال کن.</b>"
             ),
             _receipt_cancel_kb()
@@ -447,6 +478,17 @@ def receive_plan_receipt(message, plan_id, username, payment_id):
         "status='pending', updated_at=? WHERE id=? AND status='awaiting'",
         (message.photo[-1].file_id, now(), payment_id)
     )
+
+    # اگه همین لحظه خودکار تأیید شد یا سفارش منقضی شده بود، پیام اشتباه نشون ندیم
+    fresh = db_execute(
+        "SELECT status FROM payments WHERE id=?", (payment_id,), fetchone=True
+    )
+    if not fresh or fresh["status"] != "pending":
+        if fresh and fresh["status"] == "approved":
+            return  # صفحه‌ی «پرداخت دریافت شد» قبلاً نمایش داده شده
+        _edit(chat_id, screen_id, "❌ این سفارش دیگر معتبر نیست.", _home_kb())
+        return
+
     _edit(
         chat_id, screen_id,
         "✅ <b>رسید شما ثبت شد.</b>\n\n"
@@ -578,12 +620,14 @@ def _payment_row_label(payment):
 
 
 def _today_summary():
+    # «امروز» با همون ساعتی که now() می‌نویسه مقایسه میشه (نه date('now') اس‌کیوئل‌ایت)
     row = db_execute(
         """
         SELECT COALESCE(SUM(amount),0) as total, COUNT(*) as cnt
         FROM payments
-        WHERE status='approved' AND date(updated_at)=date('now')
+        WHERE status='approved' AND substr(updated_at,1,10)=substr(?,1,10)
         """,
+        (now(),),
         fetchone=True
     )
     pending_cnt = db_execute(
@@ -776,7 +820,7 @@ def payment_detail(call):
         plan_line = f"📦 پلن: {plan['name'] if plan else '---'}\n"
 
     unique_line = ""
-    if "unique_amount" in payment.keys() and payment["unique_amount"]:
+    if _unique_of(payment):
         unique_line = f"🎯 مبلغ یکتای واریزی: {payment['unique_amount']:,} تومان\n"
 
     text = (
