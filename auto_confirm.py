@@ -1,30 +1,56 @@
 # ============================================================
-# auto_confirm.py
+# auto_confirm.py  (نسخه اصلاح‌شده)
 # تایید خودکار کارت‌به‌کارت با پیامک بانک (مبلغ یکتا)
 # داخل همون پروسس ربات اجرا میشه (thread) تا SQLite قفل نشه.
 #
-# قبل از اجرا:  export SMS_TOKEN="یک-رشته-تصادفی-طولانی"
+# متغیرهای محیطی:
+#   export SMS_TOKEN="یک-رشته-تصادفی-طولانی"
+#   export PUBLIC_BASE_URL="https://your-domain.com"   (آدرس عمومی پشت nginx/HTTPS)
+#   export BANK_ACCOUNT="شماره حسابی که توی پیامک بانک میاد"
+#   export BANK_SENDER="ResalatBank"                   (اختیاری، پیش‌فرض همینه)
+#
+# استفاده:
+#   1) موقع بالا آمدن ربات، قبل از infinity_polling:  start_sms_server()
+#   2) توی فلوی خرید کارت‌به‌کارت:  amount = prepare_card_payment(payment_id, base_toman)
+#        - None  => حالت دستی (عکس فیش)
+#        - عدد   => همین مبلغ دقیق رو به کاربر نشون بده
+#   3) ادمین با دستور /autocard پنل روشن/خاموش رو می‌بینه
 # ============================================================
 import hashlib
 import hmac
+import html
+import json
 import os
 import random
 import re
 import threading
+import time
 from datetime import datetime, timedelta
+
+from telebot import types
 
 from config import bot, SUPER_ADMIN_ID
 from database import db_execute, now
 
-BANK_SENDER = "ResalatBank"          # اسم فرستنده پیامک
-BANK_ACCOUNT = "10.13651898.1"       # فقط حساب مخصوص فروش
+BANK_SENDER = os.environ.get("BANK_SENDER", "ResalatBank")   # اسم فرستنده پیامک
+BANK_ACCOUNT = os.environ.get("BANK_ACCOUNT", "")   # شماره حساب مخصوص فروش (از env؛ توی گیت‌هاب نذار)
 SMS_TOKEN = os.environ.get("SMS_TOKEN", "")
-WINDOW_MIN = 20                      # عمر یک مبلغ یکتا (دقیقه)
-OPEN_STATUSES = ("awaiting", "pending")
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
 
-_log_lock = threading.Lock()
+WINDOW_MIN = 20            # عمر یک مبلغ یکتا (دقیقه)
+HEARTBEAT_TIMEOUT = 600    # اگه این‌قدر ثانیه پینگ نیومد => گوشی آفلاین
+DUP_WINDOW_SEC = 24 * 3600  # پیامک بانک ساعت و مانده داره، پس متن عینا تکراری = ارسال دوباره
+TS_FMT = "%Y-%m-%d %H:%M:%S"
+
+_proc_lock = threading.Lock()     # پردازش پیامک‌ها پشت سر هم
+_amount_lock = threading.Lock()   # تخصیص مبلغ یکتا (جلوگیری از مبلغ تکراری)
+_last_ping = 0.0
+_server_started = False
 
 
+# ------------------------------------------------------------
+# دیتابیس و تنظیمات
+# ------------------------------------------------------------
 def ensure_schema():
     try:
         db_execute("ALTER TABLE payments ADD COLUMN unique_amount INTEGER")
@@ -33,16 +59,66 @@ def ensure_schema():
     db_execute(
         "CREATE TABLE IF NOT EXISTS sms_log (hash TEXT PRIMARY KEY, created_at TEXT)"
     )
+    db_execute(
+        "CREATE TABLE IF NOT EXISTS auto_settings (k TEXT PRIMARY KEY, v TEXT)"
+    )
+
+
+def _get_setting(key, default=None):
+    row = db_execute("SELECT v FROM auto_settings WHERE k=?", (key,), fetchone=True)
+    return row["v"] if row else default
+
+
+def _set_setting(key, value):
+    db_execute(
+        "INSERT OR REPLACE INTO auto_settings (k, v) VALUES (?, ?)", (key, str(value))
+    )
+
+
+def is_enabled():
+    """کلید روشن/خاموش ادمین (پیش‌فرض: روشن)."""
+    return _get_setting("auto_enabled", "1") == "1"
+
+
+def set_enabled(value):
+    _set_setting("auto_enabled", "1" if value else "0")
+
+
+def is_online():
+    """گوشی در ۱۰ دقیقه اخیر پینگ داده؟"""
+    return (time.time() - _last_ping) < HEARTBEAT_TIMEOUT
+
+
+def is_auto_active():
+    """ربات الان در حالت خودکار هست؟ (روشن + گوشی آنلاین)"""
+    return is_enabled() and is_online()
+
+
+# ------------------------------------------------------------
+# زمان (با همون now() دیتابیس مقایسه می‌کنیم تا مشکل UTC/ایران نداشته باشیم)
+# ------------------------------------------------------------
+def _parse_dt(value):
+    try:
+        return datetime.strptime(value, TS_FMT)
+    except Exception:
+        return None
+
+
+def _now_dt():
+    return _parse_dt(now()) or datetime.utcnow()
 
 
 def _is_recent(created_at):
-    try:
-        dt = datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S")
-    except Exception:
+    dt = _parse_dt(created_at)
+    if not dt:
         return False
-    return datetime.utcnow() - dt <= timedelta(minutes=WINDOW_MIN)
+    delta = _now_dt() - dt
+    return -timedelta(seconds=60) <= delta <= timedelta(minutes=WINDOW_MIN)
 
 
+# ------------------------------------------------------------
+# مبلغ یکتا
+# ------------------------------------------------------------
 def _recent_open_rows():
     rows = db_execute(
         "SELECT * FROM payments WHERE status IN ('awaiting','pending') "
@@ -52,11 +128,28 @@ def _recent_open_rows():
     return [r for r in rows if _is_recent(r["created_at"])]
 
 
-def make_unique_amount(base):
-    """base + عدد ۱ تا ۹۹ که با هیچ پرداخت باز دیگه‌ای برابر نباشه."""
-    used = {r["unique_amount"] for r in _recent_open_rows()}
-    candidates = [base + i for i in range(1, 100) if base + i not in used]
-    return random.choice(candidates) if candidates else None
+def assign_unique_amount(payment_id, base_toman):
+    """base + عدد ۱ تا ۹۹ که با هیچ پرداخت باز دیگه‌ای برابر نباشه؛
+    مبلغ رو توی همین payment ذخیره می‌کنه و برمی‌گردونه."""
+    with _amount_lock:
+        used = {r["unique_amount"] for r in _recent_open_rows() if r["id"] != payment_id}
+        free = [base_toman + i for i in range(1, 100) if base_toman + i not in used]
+        if not free:
+            return None
+        amount = random.choice(free)
+        db_execute(
+            "UPDATE payments SET unique_amount=? WHERE id=?", (amount, payment_id)
+        )
+        return amount
+
+
+def prepare_card_payment(payment_id, base_toman):
+    """توی فلوی خرید صدا بزن.
+    None  => تایید خودکار فعال نیست، برو سراغ حالت دستی (عکس فیش)
+    عدد   => مبلغ دقیقی که باید به کاربر نشون داده بشه (تومان)"""
+    if not is_auto_active():
+        return None
+    return assign_unique_amount(payment_id, base_toman)
 
 
 def find_open_payment(amount_toman):
@@ -70,9 +163,14 @@ def find_open_payment(amount_toman):
 _DEPOSIT_RE = re.compile(r"^\s*(?:\+([\d,]+)|([\d,]+)\+)\s*$", re.MULTILINE)
 
 
+# ارقام فارسی/عربی و جداکننده‌های هزارگان => انگلیسی
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٬،", "0123456789" * 2 + ",,")
+
+
 def parse_deposit(msg):
     """مبلغ واریز به تومان یا None."""
-    if BANK_SENDER not in msg or BANK_ACCOUNT not in msg:
+    msg = msg.translate(_DIGITS)
+    if not BANK_ACCOUNT or BANK_SENDER not in msg or BANK_ACCOUNT not in msg:
         return None
     m = _DEPOSIT_RE.search(msg)
     if not m:
@@ -91,51 +189,209 @@ def _notify_admin(text):
 
 
 def process_sms(msg):
+    if not is_enabled():
+        return {"ok": False, "why": "disabled"}
+
     h = hashlib.sha256(msg.encode()).hexdigest()
-    with _log_lock:
-        if db_execute("SELECT 1 FROM sms_log WHERE hash=?", (h,), fetchone=True):
-            return {"ok": False, "why": "duplicate"}
-        db_execute("INSERT INTO sms_log (hash, created_at) VALUES (?, ?)", (h, now()))
+    with _proc_lock:
+        # ضد تکراری: فقط وقتی تکراریه که همین پیامک چند دقیقه قبل هم اومده باشه
+        row = db_execute(
+            "SELECT created_at FROM sms_log WHERE hash=?", (h,), fetchone=True
+        )
+        if row:
+            dt = _parse_dt(row["created_at"])
+            if dt and (_now_dt() - dt).total_seconds() < DUP_WINDOW_SEC:
+                return {"ok": False, "why": "duplicate"}
+        db_execute(
+            "INSERT OR REPLACE INTO sms_log (hash, created_at) VALUES (?, ?)",
+            (h, now()),
+        )
 
-    amount = parse_deposit(msg)
-    if amount is None:
-        return {"ok": False, "why": "not a deposit"}
+        amount = parse_deposit(msg)
+        if amount is None:
+            return {"ok": False, "why": "not a deposit"}
 
-    payment = find_open_payment(amount)
-    if not payment:
-        _notify_admin(f"⚠️ واریز {amount:,} تومان رسید ولی سفارش مطابق پیدا نشد (یا بیش از یکی بود). دستی بررسی کن.")
-        return {"ok": False, "why": "no match"}
+        payment = find_open_payment(amount)
+        if not payment:
+            _notify_admin(
+                f"⚠️ واریز {amount:,} تومان رسید ولی سفارش مطابق پیدا نشد "
+                f"(یا بیش از یکی بود). دستی بررسی کن."
+            )
+            return {"ok": False, "why": "no match"}
 
-    from handlers_payment import approve_payment_core, finish_receipt_screen
-    ok, info = approve_payment_core(payment["id"])
-    if not ok:
-        _notify_admin(f"⚠️ تایید خودکار #{payment['id']} ناموفق: {info}")
-        return {"ok": False, "why": info}
+        from handlers_payment import approve_payment_core, finish_receipt_screen
 
-    finish_receipt_screen(payment["user_id"])
-    return {"ok": True, "payment_id": payment["id"]}
+        ok, info = approve_payment_core(payment["id"])
+        if not ok:
+            _notify_admin(f"⚠️ تایید خودکار #{payment['id']} ناموفق: {info}")
+            return {"ok": False, "why": info}
+
+        finish_receipt_screen(payment["user_id"])
+        return {"ok": True, "payment_id": payment["id"]}
+
+
+# ------------------------------------------------------------
+# مانیتور heartbeat (خبر به ادمین موقع قطع/وصل شدن گوشی)
+# ------------------------------------------------------------
+def _monitor_loop():
+    was_online = False
+    while True:
+        time.sleep(60)
+        try:
+            online = is_online()
+            if is_enabled():
+                if online and not was_online:
+                    _notify_admin("✅ گوشی تایید خودکار آنلاین شد. حالت خودکار فعال است.")
+                elif not online and was_online:
+                    _notify_admin(
+                        "⚠️ پینگ گوشی قطع شد. ربات موقتاً روی حالت دستی (عکس فیش) رفت "
+                        "و با برگشت پینگ دوباره خودکار می‌شود."
+                    )
+            was_online = online
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------
+# پنل ادمین: /autocard
+# ------------------------------------------------------------
+def _panel_text():
+    enabled = is_enabled()
+    if _last_ping == 0.0:
+        ping_txt = "هنوز پینگی نیامده"
+    else:
+        ping_txt = f"آخرین پینگ {int(time.time() - _last_ping)} ثانیه پیش"
+    phone = "🟢 آنلاین" if is_online() else "🔴 آفلاین"
+    mode = "⚡ خودکار" if is_auto_active() else "🧾 دستی (عکس فیش)"
+    lines = [
+        "🤖 تایید خودکار کارت‌به‌کارت",
+        "",
+        f"وضعیت: {'🟢 روشن' if enabled else '🔴 خاموش'}",
+        f"گوشی: {phone} ({ping_txt})",
+        f"حالت فعلی ربات: {mode}",
+    ]
+    if not PUBLIC_BASE_URL:
+        lines += ["", "⚠️ PUBLIC_BASE_URL تنظیم نشده."]
+    if not SMS_TOKEN:
+        lines += ["", "⚠️ SMS_TOKEN تنظیم نشده."]
+    if not BANK_ACCOUNT:
+        lines += ["", "⚠️ BANK_ACCOUNT تنظیم نشده (هیچ واریزی تایید نمیشه)."]
+    return "\n".join(lines)
+
+
+def _panel_markup():
+    kb = types.InlineKeyboardMarkup()
+    kb.add(
+        types.InlineKeyboardButton(
+            "🔴 خاموش کردن" if is_enabled() else "🟢 روشن کردن",
+            callback_data="autocard:toggle",
+        )
+    )
+    kb.add(types.InlineKeyboardButton("🔄 بروزرسانی", callback_data="autocard:refresh"))
+    kb.add(types.InlineKeyboardButton("📋 آدرس‌ها و JSON", callback_data="autocard:info"))
+    return kb
+
+
+def _info_text():
+    base = PUBLIC_BASE_URL or "https://YOUR-DOMAIN"
+    body = '{"sender":"{sms_number}","message":"{sms_message}"}'
+    return (
+        "<b>Webhook (ماکروی اول، POST)</b>\n"
+        f"<code>{html.escape(base)}/sms?token={html.escape(SMS_TOKEN)}</code>\n\n"
+        "<b>Heartbeat (ماکروی دوم، GET)</b>\n"
+        f"<code>{html.escape(base)}/ping?token={html.escape(SMS_TOKEN)}</code>\n\n"
+        "<b>Body (Content-Type: application/json)</b>\n"
+        f"<code>{html.escape(body)}</code>\n\n"
+        "اگر اسم متغیرهای پیامک فرق داشت، از دکمه Magic Text خود MacroDroid انتخاب کن."
+    )
+
+
+_handlers_registered = False
+
+
+def register_admin_handlers():
+    global _handlers_registered
+    if _handlers_registered:
+        return
+    _handlers_registered = True
+
+    @bot.message_handler(commands=["autocard"])
+    def _cmd(m):
+        if m.from_user.id != SUPER_ADMIN_ID:
+            return
+        bot.send_message(m.chat.id, _panel_text(), reply_markup=_panel_markup())
+
+    @bot.callback_query_handler(
+        func=lambda c: bool(c.data) and c.data.startswith("autocard:")
+    )
+    def _cb(c):
+        if c.from_user.id != SUPER_ADMIN_ID:
+            bot.answer_callback_query(c.id)
+            return
+        action = c.data.split(":", 1)[1]
+        if action == "info":
+            bot.answer_callback_query(c.id)
+            bot.send_message(c.message.chat.id, _info_text(), parse_mode="HTML")
+            return
+        if action == "toggle":
+            set_enabled(not is_enabled())
+        try:
+            bot.edit_message_text(
+                _panel_text(),
+                c.message.chat.id,
+                c.message.message_id,
+                reply_markup=_panel_markup(),
+            )
+        except Exception:
+            pass  # متن عوض نشده بود
+        bot.answer_callback_query(c.id)
 
 
 # ------------------------------------------------------------
 # FastAPI
 # ------------------------------------------------------------
 def start_sms_server(host="127.0.0.1", port=8000):
+    global _server_started
+    if _server_started:
+        return
+    _server_started = True
+
     import uvicorn
-    from fastapi import FastAPI, Request, HTTPException
+    from fastapi import FastAPI, Header, HTTPException, Request
     from fastapi.concurrency import run_in_threadpool
 
     ensure_schema()
     app = FastAPI()
 
-    @app.post("/sms")
-    async def sms(req: Request, token: str = ""):
-        if not SMS_TOKEN or not hmac.compare_digest(token, SMS_TOKEN):
+    def _auth(tok):
+        if not SMS_TOKEN or not hmac.compare_digest(tok or "", SMS_TOKEN):
             raise HTTPException(403)
+
+    @app.post("/sms")
+    async def sms(req: Request, token: str = "", x_token: str = Header("")):
+        _auth(token or x_token)
+        raw = (await req.body())[:5000].decode("utf-8", "ignore")
+        text = raw  # اگه JSON خراب بود (مثلاً خط جدید داخل پیامک)، همون متن خام
         try:
-            msg = (await req.json()).get("message", "")
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                text = f"{data.get('sender', '')}\n{data.get('message', '')}"
         except Exception:
-            raise HTTPException(400)
-        return await run_in_threadpool(process_sms, msg)
+            pass
+        return await run_in_threadpool(process_sms, text)
+
+    @app.get("/ping")
+    async def ping(token: str = "", x_token: str = Header("")):
+        global _last_ping
+        _auth(token or x_token)
+        _last_ping = time.time()
+        return {"ok": True}
 
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     threading.Thread(target=uvicorn.Server(config).run, daemon=True).start()
+    threading.Thread(target=_monitor_loop, daemon=True).start()
+
+
+# هندلرهای /autocard همین‌جا موقع import ثبت میشن (handlers_payment این فایل رو import می‌کنه)
+# تا حتماً قبل از fallback.py روی bot ثبت بشن و fallback جلوشون رو نگیره.
+register_admin_handlers()
