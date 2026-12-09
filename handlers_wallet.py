@@ -1,6 +1,6 @@
 # ============================================================
-# handlers_wallet.py  [نسخه‌ی کامل با تایید خودکار شارژ]
-# کیف پول: نمایش موجودی، شارژ (مبلغ یکتا + تایید خودکار با پیامک،
+# handlers_wallet.py  [نسخه‌ی کامل با فاکتور ریالی + تایید خودکار شارژ]
+# کیف پول: نمایش موجودی، شارژ (فاکتور ریالی + تایید خودکار با پیامک،
 # و در صورت آفلاین بودن گوشی: حالت دستی با عکس رسید)، تاریخچه تراکنش
 # ============================================================
 
@@ -11,7 +11,7 @@ from database import db_execute, get_setting, now
 from models import get_user, internal_user_id
 from handlers_payment import notify_admin_payment
 from keyboards import user_keyboard
-from auto_confirm import prepare_card_payment
+from auto_confirm import prepare_card_payment, invoice_text, invoice_kb
 import chat_clean as cc
 
 
@@ -147,27 +147,14 @@ def wallet_amount(message):
     # مبلغ یکتا فقط وقتی که تایید خودکار روشنه و گوشی آنلاینه؛
     # در غیر این صورت (یا اگه مبلغ آزاد پیدا نشد) None => حالت دستی با عکس رسید
     pay_amount = prepare_card_payment(payment_id, amount)
+    auto = pay_amount is not None
 
-    if pay_amount is not None:
-        text = (
-            f"💳 مبلغ دقیق: <b>{pay_amount:,} تومان</b>\n"
-            "⚠️ <b>دقیقاً همین مبلغ</b> (با چند تومن آخرش) رو به کارت زیر واریز کن؛ "
-            f"خودکار تأیید میشه و <b>{amount:,} تومان</b> به کیف پولت اضافه میشه.\n\n"
-            f"<code>{card}</code>\n"
-            f"👤 {holder}\n\n"
-            "📸 اگه تا چند دقیقه تأیید نشد، تصویر رسید رو همینجا بفرست.\n"
-            "⏰ مهلت: <b>۱۵ دقیقه</b>"
-        )
-    else:
-        text = (
-            f"💳 مبلغ: <b>{amount:,} تومان</b>\n"
-            "این مبلغ رو به کارت زیر واریز کن:\n\n"
-            f"<code>{card}</code>\n"
-            f"👤 {holder}\n\n"
-            f"📸 بعد از واریز، تصویر رسید رو همینجا بفرست تا مدیریت بررسی کنه "
-            f"و <b>{amount:,} تومان</b> به کیف پولت اضافه بشه."
-        )
-    _show(chat_id, screen_id, text, kb)
+    # فاکتور ریالی (دقیقاً همون ظاهر فاکتور خرید پلن)
+    text = invoice_text(
+        payment_id, "شارژ کیف پول", amount,
+        pay_amount if auto else amount, card, holder, auto,
+    )
+    _show(chat_id, screen_id, text, invoice_kb(payment_id, auto))
 
     bot.register_next_step_handler_by_chat_id(chat_id, wallet_receipt, amount, payment_id)
 
@@ -186,6 +173,9 @@ def wallet_receipt(message, amount, payment_id):
         return
     if payment["status"] == "approved":
         _show(chat_id, screen_id, "✅ شارژ کیف پولت قبلاً تأیید شده.", kb)
+        return
+    if payment["status"] == "expired":
+        _show(chat_id, screen_id, "❌ این فاکتور لغو یا منقضی شده. دوباره شارژ رو شروع کن.", kb)
         return
 
     if not message.photo:
