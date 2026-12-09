@@ -1,5 +1,5 @@
 # ============================================================
-# auto_confirm.py  (نسخه اصلاح‌شده)
+# auto_confirm.py  (نسخه‌ی کامل با فاکتور مشترک ریالی)
 # تایید خودکار کارت‌به‌کارت با پیامک بانک (مبلغ یکتا)
 # داخل همون پروسس ربات اجرا میشه (thread) تا SQLite قفل نشه.
 #
@@ -15,12 +15,13 @@
 #   2) توی فلوی خرید کارت‌به‌کارت:  amount = prepare_card_payment(payment_id, base_toman)
 #        - None  => حالت دستی (عکس فیش)
 #        - عدد   => مبلغ یکتا به «تومان» (به کاربر باید به «ریال» = عدد×۱۰ نشون داده بشه)
-#   3) ادمین با دستور /autocard پنل روشن/خاموش رو می‌بینه
+#   3) فاکتور آماده:  invoice_text(...) و invoice_kb(...)  (همه‌ی بخش‌ها از همین استفاده می‌کنن)
+#   4) ادمین با دستور /autocard پنل روشن/خاموش رو می‌بینه
 #
 # تغییرات این نسخه:
-#   - to_rial(): تبدیل مبلغ یکتا به ریال برای نمایش به کاربر
-#   - UNIQUE_MAX: بازه‌ی عدد یکتا قابل تنظیم (پیش‌فرض ۱ تا ۹۹ تومان)
-#   - پارس پیامک تحمل‌پذیرتر (فرمت «+مبلغ» یا «واریز ... مبلغ»)
+#   - invoice_text / invoice_kb: فاکتور مشترک ریالی برای همه‌ی بخش‌ها
+#   - هندلر دکمه‌های «ارسال دستی فیش» و «لغو فاکتور»
+#   - WINDOW_MIN = 15 (هم‌خوان با مهلت ۱۵ دقیقه‌ای فاکتور)
 # ============================================================
 import hashlib
 import hmac
@@ -43,7 +44,7 @@ BANK_ACCOUNT = os.environ.get("BANK_ACCOUNT", "")   # شماره حساب مخص
 SMS_TOKEN = os.environ.get("SMS_TOKEN", "")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
 
-WINDOW_MIN = 20            # عمر یک مبلغ یکتا (دقیقه)
+WINDOW_MIN = 15            # عمر یک مبلغ یکتا (دقیقه) = مهلت واریز توی فاکتور
 UNIQUE_MAX = 99            # عدد یکتا بین ۱ تا این مقدار (تومان) به مبلغ اضافه میشه
 HEARTBEAT_TIMEOUT = 600    # اگه این‌قدر ثانیه پینگ نیومد => گوشی آفلاین
 DUP_WINDOW_SEC = 24 * 3600  # پیامک بانک ساعت و مانده داره، پس متن عینا تکراری = ارسال دوباره
@@ -58,6 +59,60 @@ _server_started = False
 def to_rial(toman):
     """مبلغ تومان => ریال (چیزی که کاربر باید توی اپ بانک وارد کنه)."""
     return int(toman) * 10
+
+
+# ------------------------------------------------------------
+# فاکتور مشترک (همه‌ی بخش‌ها: خرید پلن، کیف پول، تمدید، افزایش حجم، نمایندگی)
+# ------------------------------------------------------------
+def invoice_text(payment_id, title, base_toman, pay_toman, card, holder,
+                 auto=True, detail_lines=None):
+    """
+    متن فاکتور. مبلغ همیشه به «ریال» و بدون کاما (قابل کپی) نشون داده میشه.
+      base_toman : مبلغ اصلی (تومان)
+      pay_toman  : مبلغ یکتای قابل واریز (تومان) - فقط تو حالت خودکار استفاده میشه
+      auto       : True => تایید خودکار، False => حالت دستی (عکس رسید)
+    """
+    extra = "".join(f"{l}\n" for l in (detail_lines or []))
+    head = (
+        f"🧾 کد فاکتور: <code>AC{payment_id}</code>\n"
+        f"{extra}"
+        f"🔹 مبلغ درخواستی: {base_toman:,} تومان\n"
+        "────────────\n"
+    )
+    card_part = (
+        f"💳 شماره کارت (بزنید کپی می‌شود):\n<code>{card}</code>\n\n"
+        f"👤 به نام: <b>{holder or '---'}</b>\n\n"
+    )
+    if auto:
+        return (
+            f"⚡ <b>فاکتور {title} (تایید خودکار و آنی)</b>\n\n" + head +
+            "💵 مبلغ دقیق قابل واریز به <b>ریال</b> (روی مبلغ بزنید کپی شود):\n"
+            f"👉 <code>{to_rial(pay_toman)}</code> ریال 👈\n"
+            "────────────\n"
+            "⚠️ <b>(حتماً عدد ریالی بالا را کپی کرده و عیناً در برنامه بانک وارد کنید)</b>\n\n"
+            + card_part +
+            f"⏱ مهلت واریز: <b>{WINDOW_MIN} دقیقه</b>\n"
+            "✅ نیازی به ارسال عکس فیش نیست! به محض واریز مبلغ دقیق بالا، "
+            "ظرف چند ثانیه به‌صورت خودکار تأیید می‌شود."
+        )
+    return (
+        f"💳 <b>پرداخت کارت به کارت — {title}</b>\n\n" + head +
+        f"💵 مبلغ قابل واریز: <code>{to_rial(base_toman)}</code> ریال\n"
+        "────────────\n"
+        + card_part +
+        "📸 بعد از واریز، تصویر رسید را همینجا بفرستید تا مدیریت بررسی کند."
+    )
+
+
+def invoice_kb(payment_id, auto=True):
+    kb = types.InlineKeyboardMarkup()
+    if auto:
+        kb.add(types.InlineKeyboardButton(
+            "✏️ مبلغ را اشتباه زدم / ارسال دستی فیش",
+            callback_data=f"invman:{payment_id}"))
+    kb.add(types.InlineKeyboardButton(
+        "❌ لغو فاکتور", callback_data=f"invcancel:{payment_id}"))
+    return kb
 
 
 # ------------------------------------------------------------
@@ -372,6 +427,70 @@ def register_admin_handlers():
             pass  # متن عوض نشده بود
         bot.answer_callback_query(c.id)
 
+    # --------------------------------------------------------
+    # دکمه‌های فاکتور: «ارسال دستی فیش» و «لغو فاکتور»
+    # (برای کیف پول، تمدید، افزایش حجم و نمایندگی)
+    # --------------------------------------------------------
+    @bot.callback_query_handler(
+        func=lambda c: bool(c.data) and c.data.startswith(("invman:", "invcancel:"))
+    )
+    def _inv(c):
+        from models import internal_user_id
+
+        action, pid = c.data.split(":", 1)
+        pid = int(pid)
+        p = db_execute("SELECT * FROM payments WHERE id=?", (pid,), fetchone=True)
+        if not p or p["user_id"] != internal_user_id(c.from_user.id):
+            bot.answer_callback_query(c.id, "این فاکتور پیدا نشد.", show_alert=True)
+            return
+        if p["status"] == "approved":
+            bot.answer_callback_query(c.id, "✅ پرداختت قبلاً تأیید شده.", show_alert=True)
+            return
+        if p["status"] not in ("awaiting", "pending"):
+            bot.answer_callback_query(c.id, "این فاکتور دیگر معتبر نیست.", show_alert=True)
+            return
+
+        chat_id, mid = c.message.chat.id, c.message.message_id
+
+        if action == "invman":
+            bot.answer_callback_query(c.id)
+            text = (
+                "🧾 <b>ارسال دستی فیش</b>\n\n"
+                "اگه مبلغ رو اشتباه واریز کردی یا تأیید خودکار انجام نشد، "
+                "<b>تصویر رسید واریز</b> رو همینجا بفرست تا مدیریت بررسی کنه.\n\n"
+                f"🧾 کد فاکتور: <code>AC{pid}</code>"
+            )
+            try:
+                bot.edit_message_text(
+                    text, chat_id, mid, parse_mode="HTML",
+                    reply_markup=invoice_kb(pid, auto=False),
+                )
+            except Exception:
+                pass
+            return
+
+        # لغو فاکتور: مبلغ یکتا آزاد میشه
+        if p["status"] != "awaiting":
+            bot.answer_callback_query(
+                c.id, "رسیدت ثبت شده و در حال بررسیه.", show_alert=True
+            )
+            return
+        db_execute(
+            "UPDATE payments SET status='expired', updated_at=? WHERE id=?",
+            (now(), pid),
+        )
+        bot.clear_step_handler_by_chat_id(chat_id)
+        bot.answer_callback_query(c.id, "فاکتور لغو شد.")
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("🏠 منوی اصلی", callback_data="go_home"))
+        try:
+            bot.edit_message_text(
+                "❌ <b>فاکتور لغو شد.</b>", chat_id, mid,
+                parse_mode="HTML", reply_markup=kb,
+            )
+        except Exception:
+            pass
+
 
 # ------------------------------------------------------------
 # FastAPI
@@ -419,6 +538,7 @@ def start_sms_server(host="127.0.0.1", port=None):
     threading.Thread(target=_monitor_loop, daemon=True).start()
 
 
-# هندلرهای /autocard همین‌جا موقع import ثبت میشن (handlers_payment این فایل رو import می‌کنه)
-# تا حتماً قبل از fallback.py روی bot ثبت بشن و fallback جلوشون رو نگیره.
+# هندلرهای /autocard و دکمه‌های فاکتور همین‌جا موقع import ثبت میشن
+# (handlers_payment این فایل رو import می‌کنه) تا حتماً قبل از fallback.py
+# روی bot ثبت بشن و fallback جلوشون رو نگیره.
 register_admin_handlers()
