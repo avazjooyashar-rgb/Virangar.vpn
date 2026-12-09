@@ -1,5 +1,5 @@
 # ============================================================
-# handlers_renewal.py  [نسخه‌ی کامل با تایید خودکار کارت‌به‌کارت]
+# handlers_renewal.py  [نسخه‌ی کامل با فاکتور ریالی + تایید خودکار]
 # تمدید سرویس و افزایش حجم — همیشه اول روی پنل PasarGuard اعمال
 # می‌شود و فقط در صورت موفقیت پنل، دیتابیس داخلی آپدیت می‌شود.
 # افزایش حجم دقیقاً مثل تمدید عمل می‌کند (هم حجم هم زمان اضافه
@@ -7,8 +7,9 @@
 # بعد از هر تمدید/افزایش موفق، total_duration_days نیز جمع می‌شود
 # تا برچسب سرویس (مثل «20GB 60روزه») همیشه واقعی و به‌روز بماند.
 #
-# کارت‌به‌کارت: مبلغ یکتا + تایید خودکار با پیامک بانک؛ اگه گوشی
-# آفلاین یا تایید خودکار خاموش باشه، حالت دستی (عکس رسید + تایید ادمین).
+# کارت‌به‌کارت: فاکتور ریالی (مبلغ یکتا + تایید خودکار با پیامک بانک)؛
+# اگه گوشی آفلاین یا تایید خودکار خاموش باشه، حالت دستی
+# (عکس رسید + تایید ادمین).
 # ============================================================
 from datetime import datetime, timedelta
 
@@ -17,7 +18,7 @@ from config import bot
 from database import db_execute, get_setting, now
 from models import internal_user_id, get_user
 from pasarguard_api import pasarguard_apply_renewal
-from auto_confirm import prepare_card_payment
+from auto_confirm import prepare_card_payment, invoice_text, invoice_kb
 import chat_clean as cc
 
 
@@ -120,30 +121,11 @@ def _create_card_payment(telegram_id, service_id, plan_id, ptype, price, days, v
     return payment_id, (pay_amount if auto else price), auto
 
 
-def _card_text(title, detail_lines, price, pay_amount, auto, card, holder):
-    text = f"💳 <b>پرداخت کارت به کارت — {title}</b>\n\n"
-    for line in detail_lines:
-        text += f"{line}\n"
-    if detail_lines:
-        text += "\n"
-    if auto:
-        text += (
-            f"💰 مبلغ دقیق: <b>{pay_amount:,} تومان</b>\n"
-            "⚠️ <b>دقیقاً همین مبلغ</b> رو واریز کن (با همین چند تومن آخر) "
-            "تا خودکار تأیید بشه.\n\n"
-            f"💳 شماره کارت:\n<code>{card}</code>\n\n"
-            f"👤 به نام: <b>{holder or '---'}</b>\n\n"
-            "✅ بعد از واریز، تأیید خودکار انجام میشه.\n"
-            "📸 اگه تا چند دقیقه تأیید نشد، تصویر رسید رو همینجا بفرست."
-        )
-    else:
-        text += (
-            f"💰 مبلغ: <b>{price:,} تومان</b>\n\n"
-            f"💳 شماره کارت:\n<code>{card}</code>\n\n"
-            f"👤 به نام: <b>{holder or '---'}</b>\n\n"
-            "بعد از انتقال وجه، تصویر رسید را همینجا ارسال کنید."
-        )
-    return text
+def _card_text(title, detail_lines, price, pay_amount, auto, card, holder, payment_id):
+    """فاکتور ریالی مشترک (همون ظاهر خرید پلن)."""
+    return invoice_text(
+        payment_id, title, price, pay_amount, card, holder, auto, detail_lines
+    )
 
 
 def _store_receipt(message, payment_id):
@@ -163,7 +145,7 @@ def _store_receipt(message, payment_id):
         (message.photo[-1].file_id, now(), payment_id)
     )
 
-    # اگه همین لحظه خودکار تأیید شد یا درخواست منقضی شده بود
+    # اگه همین لحظه خودکار تأیید شد یا درخواست منقضی/لغو شده بود
     fresh = db_execute("SELECT * FROM payments WHERE id=?", (payment_id,), fetchone=True)
     if not fresh or fresh["status"] != "pending":
         if fresh and fresh["status"] == "approved":
@@ -176,7 +158,7 @@ def _receipt_reply(chat_id, state, auto, what):
     if state == "approved":
         cc.show(chat_id, "✅ پرداخت شما قبلاً تأیید شده.")
     elif state == "invalid":
-        cc.show(chat_id, "❌ این درخواست دیگر معتبر نیست. دوباره از اول شروع کن.")
+        cc.show(chat_id, "❌ این فاکتور دیگر معتبر نیست (لغو یا منقضی شده). دوباره از اول شروع کن.")
     elif auto:
         cc.show(
             chat_id,
@@ -328,7 +310,7 @@ def renew_wallet(call):
 
 
 # ============================================================
-# RENEW — کارت به کارت (خودکار با پیامک، یا دستی با تأیید ادمین)
+# RENEW — کارت به کارت (فاکتور ریالی؛ خودکار با پیامک، یا دستی با تأیید ادمین)
 # ============================================================
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("renewcard:"))
@@ -356,9 +338,9 @@ def renew_card(call):
         price, service["plan_duration"], service["plan_volume"]
     )
 
-    text = _card_text("تمدید سرویس", [], price, pay_amount, auto, card, holder)
+    text = _card_text("تمدید سرویس", [], price, pay_amount, auto, card, holder, payment_id)
     cc.safe_delete(chat_id, call.message.message_id)  # صفحه‌ی روش پرداخت پاک بشه
-    cc.show(chat_id, text, parse_mode="HTML")
+    cc.show(chat_id, text, parse_mode="HTML", reply_markup=invoice_kb(payment_id, auto))
     bot.register_next_step_handler_by_chat_id(
         chat_id, receive_renew_receipt, service_id, payment_id
     )
@@ -567,7 +549,7 @@ def increase_wallet(call):
 
 
 # ============================================================
-# INCREASE VOLUME — کارت به کارت (خودکار با پیامک، یا دستی با تأیید ادمین)
+# INCREASE VOLUME — کارت به کارت (فاکتور ریالی؛ خودکار با پیامک، یا دستی با تأیید ادمین)
 # ============================================================
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("inccard:"))
@@ -610,9 +592,9 @@ def increase_card(call):
         f"➕ حجم: {pkg['volume']} GB",
         f"⏳ مدت: {pkg['duration']} روز",
     ]
-    text = _card_text("افزایش حجم", details, pkg["price"], pay_amount, auto, card, holder)
+    text = _card_text("افزایش حجم", details, pkg["price"], pay_amount, auto, card, holder, payment_id)
     cc.safe_delete(chat_id, call.message.message_id)  # صفحه‌ی روش پرداخت پاک بشه
-    cc.show(chat_id, text, parse_mode="HTML")
+    cc.show(chat_id, text, parse_mode="HTML", reply_markup=invoice_kb(payment_id, auto))
     bot.register_next_step_handler_by_chat_id(
         chat_id, receive_increase_receipt, service_id, pkg_id, payment_id
     )
