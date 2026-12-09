@@ -1,11 +1,16 @@
 # ============================================================
-# handlers_reseller.py  [نسخه‌ی v3 + تایید خودکار کارت‌به‌کارت]
+# handlers_reseller.py  [نسخه‌ی v4 + فاکتور ریالی کارت‌به‌کارت]
 # پنل نمایندگی از دید کاربر:
-#   - خرید حجم نمایندگی (کارت به کارت: خودکار با پیامک بانک، یا
-#     دستی با عکس رسید + تأیید ادمین وقتی گوشی آفلاینه)
+#   - خرید حجم نمایندگی (کارت به کارت: فاکتور ریالی + تایید خودکار با
+#     پیامک بانک، یا دستی با عکس رسید + تأیید ادمین وقتی گوشی آفلاینه)
 #   - پنل‌های من = استخرهای حجمی که در هر پنل داره
 #   - ساخت سرویس برای مشتری (نام / حجم / مدت / دستگاه + QR کد)
 #   - کاربران من = لیست سرویس‌هایی که برای مشتری‌هاش ساخته
+#
+# تغییرات v4:
+#   - صفحه‌ی پرداخت خرید حجم نمایندگی به «فاکتور ریالی» مشترک تبدیل شد
+#     (invoice_text / invoice_kb از auto_confirm.py): کد فاکتور، مبلغ
+#     دقیق به ریال قابل کپی، دکمه‌ی ارسال دستی فیش و لغو فاکتور
 #
 # تغییرات v3:
 #   - ورود به «پنل نمایندگی» کیبورد منوی کاربر رو دوباره تثبیت می‌کنه
@@ -41,7 +46,7 @@ from pasarguard_api import (
     pasarguard_delete_service,
     pasarguard_get_user_usage,
 )
-from auto_confirm import prepare_card_payment
+from auto_confirm import prepare_card_payment, invoice_text, invoice_kb
 import chat_clean as cc
 import reseller_billing
 
@@ -347,9 +352,6 @@ def _start_payment(chat_id, message_id, back_cb, volume_gb, price, reseller_plan
         cc.show(chat_id, "❌ پرداخت کارت به کارت فعلاً تنظیم نشده.")
         return
 
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("🔙 انصراف", callback_data=back_cb))
-
     # هر انتظار قبلیِ این کاربر برای خرید نمایندگی منقضی بشه (مبلغ یکتاش آزاد میشه)
     user_id = internal_user_id(telegram_id)
     db_execute(
@@ -372,28 +374,15 @@ def _start_payment(chat_id, message_id, back_cb, volume_gb, price, reseller_plan
 
     # None => گوشی آفلاین / تایید خودکار خاموش / مبلغ آزاد نمونده => حالت دستی
     pay_amount = prepare_card_payment(payment_id, price)
+    auto = pay_amount is not None
 
-    if pay_amount is not None:
-        text = (
-            f"📦 حجم: <b>{_fmt_gb(volume_gb)} GB</b>\n"
-            f"💳 مبلغ دقیق: <b>{pay_amount:,} تومان</b>\n"
-            "⚠️ <b>دقیقاً همین مبلغ</b> (با چند تومن آخرش) رو به کارت زیر انتقال بده "
-            "تا خودکار تأیید بشه:\n\n"
-            f"<code>{card}</code>\n"
-            f"👤 {holder or '---'}\n\n"
-            "✅ بعد از واریز، تأیید خودکار انجام میشه.\n"
-            "📸 اگه تا چند دقیقه تأیید نشد، تصویر رسید رو همینجا بفرست."
-        )
-    else:
-        text = (
-            f"📦 حجم: <b>{_fmt_gb(volume_gb)} GB</b>\n"
-            f"💳 مبلغ <b>{price:,} تومان</b> رو به کارت زیر انتقال بده:\n\n"
-            f"<code>{card}</code>\n"
-            f"👤 {holder or '---'}\n\n"
-            "بعد از انتقال، تصویر رسید رو همینجا بفرست."
-        )
-
-    render(chat_id, text, kb, message_id)
+    # فاکتور ریالی (دقیقاً همون ظاهر فاکتور خرید پلن)
+    text = invoice_text(
+        payment_id, "خرید حجم نمایندگی", price,
+        pay_amount if auto else price, card, holder, auto,
+        detail_lines=[f"📦 حجم: <b>{_fmt_gb(volume_gb)} GB</b>"],
+    )
+    render(chat_id, text, invoice_kb(payment_id, auto), message_id)
     bot.register_next_step_handler_by_chat_id(
         chat_id, respay_receipt, reseller_plan_id, volume_gb, price, back_cb, payment_id
     )
@@ -551,12 +540,12 @@ def respay_receipt(message, reseller_plan_id, volume_gb, price, back_cb, payment
         (file_id, now(), payment_id)
     )
 
-    # اگه همین لحظه خودکار تأیید شد یا درخواست منقضی شده بود، پیام اشتباه نشون ندیم
+    # اگه همین لحظه خودکار تأیید شد یا درخواست منقضی/لغو شده بود، پیام اشتباه نشون ندیم
     fresh = db_execute("SELECT * FROM payments WHERE id=?", (payment_id,), fetchone=True)
     if not fresh or fresh["status"] != "pending":
         if fresh and fresh["status"] == "approved":
             return  # پیام «خرید تأیید شد» جداگانه برای کاربر فرستاده میشه
-        _edit_screen(chat_id, "❌ این درخواست دیگر معتبر نیست. دوباره از اول شروع کن.", ok_kb)
+        _edit_screen(chat_id, "❌ این فاکتور دیگر معتبر نیست (لغو یا منقضی شده). دوباره از اول شروع کن.", ok_kb)
         return
 
     if _unique_of(fresh):
