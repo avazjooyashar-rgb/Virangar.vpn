@@ -1,8 +1,12 @@
 # ============================================================
-# handlers_payment.py  [نسخه‌ی اصلاح‌شده: نمایش مبلغ به ریال + دکمه‌ی ارسال دستی فیش]
+# handlers_payment.py  [نسخه‌ی اصلاح‌شده: فاکتور ریالی مشترک در هر دو حالت]
 # پرداخت کارت به کارت (مبلغ یکتا + تایید خودکار با پیامک بانک،
 # و در صورت آفلاین بودن گوشی: حالت دستی با عکس رسید)،
 # کیف پول، آنلاین، تأیید/رد توسط مدیر + پنل «مدیریت پرداخت‌ها»
+#
+# تغییر این نسخه: صفحه‌ی پرداخت خرید پلن (هم خودکار هم دستی) از
+# فاکتور مشترک auto_confirm.invoice_text / invoice_kb استفاده می‌کنه؛
+# یعنی مبلغ همیشه به ریال، با کد فاکتور و دکمه‌های لغو/ارسال دستی فیش.
 #
 # نیازمندی: pip install "qrcode[pil]" fastapi uvicorn
 # ============================================================
@@ -22,7 +26,7 @@ from decorators import admin_only
 from keyboards import admin_keyboard, user_keyboard
 from datetime import datetime
 import chat_clean as cc
-from auto_confirm import prepare_card_payment, to_rial
+from auto_confirm import prepare_card_payment, to_rial, invoice_text, invoice_kb
 
 try:
     import qrcode
@@ -240,6 +244,17 @@ def _expire_receipt_wait(chat_id, token):
 
     bot.clear_step_handler_by_chat_id(chat_id)
 
+    # فاکتور منقضی بشه تا مبلغ یکتاش آزاد بشه و واریز دیرهنگام اشتباهی تأیید نشه
+    if wait.get("payment_id"):
+        try:
+            db_execute(
+                "UPDATE payments SET status='expired', updated_at=? "
+                "WHERE id=? AND status='awaiting'",
+                (now(), wait["payment_id"])
+            )
+        except Exception:
+            traceback.print_exc()
+
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("🔄 شروع دوباره", callback_data="buy_back_home"))
     kb.add(types.InlineKeyboardButton("🏠 منوی اصلی", callback_data="go_home"))
@@ -281,57 +296,34 @@ def finish_receipt_screen(internal_uid):
 # MANUAL PAYMENT (plan purchase) - card to card
 # حالت خودکار: مبلغ یکتا (نمایش به ریال) + تایید با پیامک
 # حالت دستی (گوشی آفلاین یا تایید خودکار خاموش): فقط عکس رسید
+# هر دو حالت از فاکتور مشترک ریالی استفاده می‌کنن.
 # ============================================================
 def _receipt_screen_text(plan, pay_amount, auto=False, error=None, payment_id=None):
     """
-    pay_amount همیشه به «تومان» هست.
-    در حالت خودکار مبلغ به ریال (×۱۰) نشون داده میشه چون پیامک بانک به ریاله
-    و کاربر باید همین عدد رو توی اپ بانک وارد کنه.
+    pay_amount همیشه به «تومان» هست و تو فاکتور به ریال (×۱۰) نشون داده میشه،
+    چون پیامک بانک به ریاله و کاربر باید همین عدد رو توی اپ بانک وارد کنه.
     """
     card = get_setting("card_number", "")
     holder = get_setting("card_holder", "")
     text = ""
     if error:
         text += f"{error}\n\n"
-    if auto:
-        rial = to_rial(pay_amount)
-        invoice = f"AC{payment_id}" if payment_id else "---"
-        text += (
-            "⚡ <b>فاکتور پرداخت کارت‌به‌کارت (تایید خودکار و آنی)</b>\n\n"
-            f"🧾 کد فاکتور: <code>{invoice}</code>\n"
-            f"🔹 مبلغ پلن: {plan['price']:,} تومان\n"
-            "────────────\n"
-            "💵 مبلغ دقیق قابل واریز به <b>ریال</b> (روی مبلغ بزنید کپی شود):\n"
-            f"👉 <code>{rial}</code> ریال 👈\n"
-            f"(معادل {pay_amount:,} تومان)\n"
-            "────────────\n"
-            "⚠️ <b>(حتماً عدد ریالی بالا را کپی کرده و عیناً در برنامه بانک وارد کنید)</b>\n\n"
-            f"💳 شماره کارت (بزنید کپی می‌شود):\n<code>{card}</code>\n\n"
-            f"👤 به نام: <b>{holder or '---'}</b>\n\n"
-            "⏱ مهلت واریز: <b>15 دقیقه</b>\n"
-            "✅ نیازی به ارسال عکس فیش نیست! به محض واریز مبلغ دقیق، "
-            "ظرف چند ثانیه پرداخت به‌صورت خودکار تأیید می‌شود."
-        )
-    else:
-        text += (
-            "💳 <b>پرداخت کارت به کارت</b>\n\n"
-            f"💰 مبلغ: <b>{pay_amount:,} تومان</b>\n\n"
-            f"💳 شماره کارت:\n<code>{card}</code>\n\n"
-            f"👤 به نام: <b>{holder or '---'}</b>\n\n"
-            "📸 بعد از واریز، تصویر رسید رو همینجا بفرست تا مدیریت بررسی کنه.\n"
-            "⏰ مهلت: <b>۱۵ دقیقه</b>"
-        )
+    text += invoice_text(
+        payment_id or 0, "خرید سرویس", plan["price"], pay_amount,
+        card, holder, auto,
+        detail_lines=[f"📦 پلن: {plan['name']}"],
+    )
     return text
 
 
-def _receipt_cancel_kb(payment_id=None):
-    """payment_id فقط تو حالت خودکار پاس داده میشه تا دکمه‌ی «ارسال دستی فیش» اضافه بشه."""
-    kb = types.InlineKeyboardMarkup()
+def _receipt_cancel_kb(payment_id=None, auto=True):
+    """
+    با payment_id: دکمه‌های فاکتور (ارسال دستی فیش + لغو فاکتور).
+    بدون payment_id: فقط دکمه‌ی بازگشت (صفحه‌ی قدیمیِ ارسال دستی).
+    """
     if payment_id:
-        kb.add(types.InlineKeyboardButton(
-            "✏️ مبلغ را اشتباه زدم / ارسال دستی فیش",
-            callback_data=f"paymanual:{payment_id}"
-        ))
+        return invoice_kb(payment_id, auto)
+    kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data="paycancel"))
     return kb
 
@@ -394,11 +386,11 @@ def manual_payment(call):
     if not auto:
         pay_amount = plan["price"]
 
-    # همون پیام روش پرداخت به صفحه‌ی کارت به کارت تبدیل میشه
+    # همون پیام روش پرداخت به صفحه‌ی کارت به کارت (فاکتور ریالی) تبدیل میشه
     message_id = _edit(
         chat_id, call.message.message_id,
         _receipt_screen_text(plan, pay_amount, auto=auto, payment_id=payment_id),
-        _receipt_cancel_kb(payment_id if auto else None)
+        _receipt_cancel_kb(payment_id, auto)
     )
 
     token = uuid.uuid4().hex
@@ -424,7 +416,7 @@ def manual_payment(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("paymanual:"))
 def payment_switch_to_manual(call):
-    """کاربر مبلغ رو اشتباه زده یا نمی‌خواد منتظر خودکار بمونه: صفحه‌ی ارسال عکس فیش."""
+    """(نسخه‌ی قدیمی دکمه) کاربر مبلغ رو اشتباه زده: صفحه‌ی ارسال عکس فیش."""
     chat_id = call.message.chat.id
     try:
         payment_id = int(call.data.split(":")[1])
@@ -457,7 +449,7 @@ def payment_switch_to_manual(call):
         f"💰 مبلغ پلن: {plan['price']:,} تومان\n"
         "⏰ مهلت: <b>۱۵ دقیقه</b>"
     )
-    _edit(chat_id, call.message.message_id, text, _receipt_cancel_kb())
+    _edit(chat_id, call.message.message_id, text, _receipt_cancel_kb(payment_id, False))
 
     # اگه به هر دلیلی انتظار رسید فعال نبود، دوباره فعالش کن
     wait = _receipt_wait.get(chat_id)
@@ -538,6 +530,15 @@ def receive_plan_receipt(message, plan_id, username, payment_id):
         _edit(chat_id, screen_id, "✅ پرداختت قبلاً تأیید شده.", _home_kb())
         return
 
+    if payment["status"] == "expired":
+        _cancel_receipt_wait(chat_id)
+        _edit(
+            chat_id, screen_id,
+            "❌ این فاکتور لغو یا منقضی شده. دوباره خرید رو شروع کن.",
+            _home_kb([("🔄 خرید دوباره", "buy_back_home")])
+        )
+        return
+
     if not message.photo:
         unique = _unique_of(payment)
         _edit(
@@ -547,7 +548,7 @@ def receive_plan_receipt(message, plan_id, username, payment_id):
                 error="❌ <b>لطفاً تصویر رسید را ارسال کن.</b>",
                 payment_id=payment_id
             ),
-            _receipt_cancel_kb(payment_id if unique else None)
+            _receipt_cancel_kb(payment_id, bool(unique))
         )
         bot.register_next_step_handler_by_chat_id(
             chat_id, receive_plan_receipt, plan_id, username, payment_id
