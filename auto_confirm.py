@@ -67,40 +67,44 @@ def to_rial(toman):
 def invoice_text(payment_id, title, base_toman, pay_toman, card, holder,
                  auto=True, detail_lines=None):
     """
-    متن فاکتور. مبلغ همیشه به «ریال» و بدون کاما (قابل کپی) نشون داده میشه.
+    متن فاکتور (یک قالب برای همه‌ی بخش‌ها). مبلغ فقط به «ریال» و بدون کاما
+    (قابل کپی) نشون داده میشه.
       base_toman : مبلغ اصلی (تومان)
-      pay_toman  : مبلغ یکتای قابل واریز (تومان) - فقط تو حالت خودکار استفاده میشه
-      auto       : True => تایید خودکار، False => حالت دستی (عکس رسید)
+      pay_toman  : مبلغ یکتای قابل واریز (تومان) - فقط تو حالت auto
+      auto       : True => مبلغ یکتا + تایید خودکار | False => مبلغ اصلی + فقط رسید
     """
     extra = "".join(f"{l}\n" for l in (detail_lines or []))
-    head = (
+    rial = to_rial(pay_toman if auto else base_toman)
+
+    if auto:
+        head_title = f"⚡ <b>فاکتور {title} (تایید خودکار و آنی)</b>"
+        footer = (
+            f"⏱ مهلت واریز: <b>{WINDOW_MIN} دقیقه</b>\n"
+            "✅ نیازی به ارسال عکس فیش نیست! به محض واریز مبلغ دقیق بالا، "
+            "ظرف چند ثانیه به‌صورت خودکار تأیید می‌شود.\n"
+            "📸 اگه تا چند دقیقه تأیید نشد، دکمه‌ی «ارسال دستی فیش» رو بزن "
+            "و تصویر رسید رو بفرست."
+        )
+    else:
+        head_title = f"💳 <b>فاکتور {title} (کارت‌به‌کارت)</b>"
+        footer = (
+            f"⏱ مهلت واریز: <b>{WINDOW_MIN} دقیقه</b>\n"
+            "📸 بعد از واریز، تصویر رسید را همینجا بفرستید تا مدیریت بررسی کند."
+        )
+
+    return (
+        f"{head_title}\n\n"
         f"🧾 کد فاکتور: <code>AC{payment_id}</code>\n"
         f"{extra}"
         f"🔹 مبلغ درخواستی: {base_toman:,} تومان\n"
         "────────────\n"
-    )
-    card_part = (
+        "💵 مبلغ دقیق قابل واریز به <b>ریال</b> (روی مبلغ بزنید کپی شود):\n"
+        f"👉 <code>{rial}</code> ریال 👈\n"
+        "────────────\n"
+        "⚠️ <b>(حتماً عدد ریالی بالا را کپی کرده و عیناً در برنامه بانک وارد کنید)</b>\n\n"
         f"💳 شماره کارت (بزنید کپی می‌شود):\n<code>{card}</code>\n\n"
         f"👤 به نام: <b>{holder or '---'}</b>\n\n"
-    )
-    if auto:
-        return (
-            f"⚡ <b>فاکتور {title} (تایید خودکار و آنی)</b>\n\n" + head +
-            "💵 مبلغ دقیق قابل واریز به <b>ریال</b> (روی مبلغ بزنید کپی شود):\n"
-            f"👉 <code>{to_rial(pay_toman)}</code> ریال 👈\n"
-            "────────────\n"
-            "⚠️ <b>(حتماً عدد ریالی بالا را کپی کرده و عیناً در برنامه بانک وارد کنید)</b>\n\n"
-            + card_part +
-            f"⏱ مهلت واریز: <b>{WINDOW_MIN} دقیقه</b>\n"
-            "✅ نیازی به ارسال عکس فیش نیست! به محض واریز مبلغ دقیق بالا، "
-            "ظرف چند ثانیه به‌صورت خودکار تأیید می‌شود."
-        )
-    return (
-        f"💳 <b>پرداخت کارت به کارت — {title}</b>\n\n" + head +
-        f"💵 مبلغ قابل واریز: <code>{to_rial(base_toman)}</code> ریال\n"
-        "────────────\n"
-        + card_part +
-        "📸 بعد از واریز، تصویر رسید را همینجا بفرستید تا مدیریت بررسی کند."
+        f"{footer}"
     )
 
 
@@ -215,9 +219,9 @@ def assign_unique_amount(payment_id, base_toman):
 
 def prepare_card_payment(payment_id, base_toman):
     """توی فلوی خرید صدا بزن.
-    None  => تایید خودکار فعال نیست، برو سراغ حالت دستی (عکس فیش)
+    None  => کلید ادمین (/autocard) خاموشه یا مبلغ آزاد نمونده، حالت دستی (عکس فیش)
     عدد   => مبلغ یکتا به تومان (برای نمایش به کاربر × ۱۰ = ریال)"""
-    if not is_auto_active():
+    if not is_enabled():
         return None
     return assign_unique_amount(payment_id, base_toman)
 
@@ -343,7 +347,7 @@ def _panel_text():
     else:
         ping_txt = f"آخرین پینگ {int(time.time() - _last_ping)} ثانیه پیش"
     phone = "🟢 آنلاین" if is_online() else "🔴 آفلاین"
-    mode = "⚡ خودکار" if is_auto_active() else "🧾 دستی (عکس فیش)"
+    mode = "⚡ فاکتور خودکار (مبلغ یکتا)" if enabled else "🧾 دستی (عکس فیش)"
     lines = [
         "🤖 تایید خودکار کارت‌به‌کارت",
         "",
