@@ -11,8 +11,8 @@
 #     نداد/خطا داد، کاربر به مرحله‌ی پرداخت نمیره و ازش خواسته میشه
 #     چند لحظه بعد دوباره تلاش کنه (قبلاً بی‌صدا رد میشد و بعد از
 #     پرداخت خطای 409 می‌گرفتیم)
-#   - [ظاهر جدید] لیست پنل‌ها شماره‌دار، و پلن‌ها به‌صورت جدول
-#     مونواسپیس (گیگ / تومان / مدت) با دکمه‌های شماره
+#   - [ظاهر جدید] دکمه‌ی هر پلن با قالب یکسان:
+#     💎 60 گیگ ┃ 360,000 تومان ┃ 60 روز
 # ============================================================
 import re
 from datetime import datetime
@@ -84,26 +84,21 @@ def _ensure_menu_keyboard(chat_id, telegram_id):
 
 
 # ============================================================
-# STYLE HELPERS — ظاهر شماره‌دار و جدول پلن‌ها
+# STYLE HELPERS — قالب دکمه‌ی پلن‌ها
 # ============================================================
 
-NUM_EMOJI = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
 RLM = "\u200f"
-LRM = "\u200e"
-LINE = "━━━━━━━━━━━━━━"
+RLI = "\u2067"   # شروع جزیره‌ی راست‌چین
+PDI = "\u2069"   # پایان جزیره
 
 
-def _num_label(i):
-    """i از 1 شروع میشه؛ بعد از 10 عدد ساده نشون داده میشه."""
-    return NUM_EMOJI[i - 1] if i <= len(NUM_EMOJI) else str(i)
+def _seg(text):
+    """هر تیکه جدا چیده میشه تا عدد و واحد از هم جدا نشن."""
+    return f"{RLI}{text}{PDI}"
 
 
 def _duration_label(days):
-    """مضرب ۳۰ روز → «N ماهه»، غیر از اون → «N روز»."""
-    days = int(days)
-    if days >= 30 and days % 30 == 0:
-        return f"{days // 30} ماهه"
-    return f"{days} روز"
+    return f"{int(days)} روز"
 
 
 # ============================================================
@@ -122,25 +117,18 @@ def active_panels_with_plans():
 
 def panels_keyboard():
     panels = active_panels_with_plans()
-    kb = types.InlineKeyboardMarkup(row_width=3)
-    kb.add(*[
-        types.InlineKeyboardButton(
-            _num_label(i), callback_data=f"buypanel:{panel['id']}"
+    kb = types.InlineKeyboardMarkup()
+    for panel in panels:
+        kb.add(
+            types.InlineKeyboardButton(
+                panel['name'],
+                callback_data=f"buypanel:{panel['id']}"
+            )
         )
-        for i, panel in enumerate(panels, 1)
-    ])
-    kb.row(
+    kb.add(
         types.InlineKeyboardButton("🏠 بازگشت به منوی اصلی", callback_data="go_home")
     )
     return kb, panels
-
-
-def panels_text(panels):
-    lines = ["🖥 <b>انتخاب پنل</b>", LINE]
-    for i, panel in enumerate(panels, 1):
-        lines.append(f"{RLM}{_num_label(i)}  {panel['name']}")
-    lines += [LINE, "👇 شماره‌ی پنل رو انتخاب کن"]
-    return "\n".join(lines)
 
 
 @bot.message_handler(func=lambda m: m.text == "🛒 خرید VPN")
@@ -163,7 +151,13 @@ def show_panels(chat_id, message_id=None):
         _screen(chat_id, "❌ در حال حاضر هیچ پنل فعالی با پلن موجود نیست.",
                 _no_panel_markup(), message_id)
         return
-    new_id = _screen(chat_id, panels_text(panels), kb, message_id)
+    new_id = _screen(
+        chat_id,
+        "🖥 <b>انتخاب پنل</b>\n\n"
+        "لطفاً یکی از پنل‌های زیر را انتخاب کنید:",
+        kb,
+        message_id
+    )
     if new_id:
         _buy_screen[chat_id] = new_id
 
@@ -192,39 +186,24 @@ def plans_keyboard(panel_id):
     WHERE active=1 AND panel_id=?
     ORDER BY sort_order, id
     """, (panel_id,), fetchall=True)
-    kb = types.InlineKeyboardMarkup(row_width=3)
-    kb.add(*[
-        types.InlineKeyboardButton(
-            _num_label(i), callback_data=f"buyplan:{plan['id']}"
+    kb = types.InlineKeyboardMarkup()
+    for plan in plans:
+        text = (
+            f"{RLM}💎 "
+            f"{_seg(str(plan['volume']) + ' گیگ')} ┃ "
+            f"{_seg(format(plan['price'], ',') + ' تومان')} ┃ "
+            f"{_seg(_duration_label(plan['duration']))}"
         )
-        for i, plan in enumerate(plans, 1)
-    ])
-    kb.row(
+        kb.add(
+            types.InlineKeyboardButton(
+                text,
+                callback_data=f"buyplan:{plan['id']}"
+            )
+        )
+    kb.add(
         types.InlineKeyboardButton("🔙 بازگشت", callback_data="buy_back_home")
     )
     return kb, plans
-
-
-def plans_text(panel, plans):
-    rows = [
-        (str(i), str(p["volume"]), f"{p['price']:,}", _duration_label(p["duration"]))
-        for i, p in enumerate(plans, 1)
-    ]
-    w0 = max(len(r[0]) for r in rows)
-    w1 = max(len(r[1]) for r in rows)
-    w2 = max(len(r[2]) for r in rows)
-
-    table = [
-        f"{LRM}{n.rjust(w0)}   {gb.rjust(w1)} گیگ   {price.rjust(w2)} تومان   {LRM}{dur}"
-        for n, gb, price, dur in rows
-    ]
-
-    return (
-        f"⚡ <b>{panel['name']}</b>\n"
-        f"{LINE}\n"
-        f"<pre>{chr(10).join(table)}</pre>\n"
-        "👇 شماره‌ی پلن رو انتخاب کن"
-    )
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("buypanel:"))
@@ -256,7 +235,8 @@ def select_panel(call):
     else:
         new_id = _screen(
             call.message.chat.id,
-            plans_text(panel, plans),
+            f"پنل: <b>{panel['name']}</b>\n\n"
+            "💎 یکی از پلن‌های زیر را انتخاب کنید:",
             kb,
             call.message.message_id
         )
