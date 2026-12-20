@@ -1,29 +1,29 @@
 # ============================================================
-# handlers_reseller.py  [نسخه‌ی v5 + فاکتور ریالی کارت‌به‌کارت]
+# handlers_reseller.py  [نسخه‌ی v6 + فاکتور ریالی کارت‌به‌کارت]
 # پنل نمایندگی از دید کاربر:
 #   - خرید حجم نمایندگی (کارت به کارت: فاکتور ریالی + تایید خودکار با
 #     پیامک بانک، یا دستی با عکس رسید + تأیید ادمین وقتی گوشی آفلاینه)
 #   - پنل‌های من = استخرهای حجمی که در هر پنل داره
 #   - ساخت سرویس برای مشتری (نام / حجم / مدت / دستگاه + QR کد)
-#   - کاربران من = لیست سرویس‌هایی که برای مشتری‌هاش ساخته
+#   - مشتری‌ها از داخل هر پنل دیده میشن
+#
+# تغییرات v6:
+#   - منوی اصلی نمایندگی فقط دو دکمه: خرید حجم + پنل‌های من
+#     («کاربران من» و «آمار» از منو برداشته شد)
+#   - ظاهر جدید: منوی اصلی، صفحه‌ی خرید حجم، لیست پنل‌های من
 #
 # تغییرات v5:
-#   - حذف سرویس مشتری: اگه سرویس روی پنل وجود نداشت (مثلاً از پنل
-#     پاک شده)، همیشه از ربات حذف میشه. اگه پنل خطای دیگه‌ای داد،
-#     دکمه‌ی «حذف اجباری (فقط از ربات)» نشون داده میشه
+#   - حذف سرویس مشتری: اگه سرویس روی پنل وجود نداشت، همیشه از ربات
+#     حذف میشه؛ اگه پنل خطای دیگه‌ای داد، «حذف اجباری» نشون داده میشه
 #   - متن دکمه‌ی منو با کیبورد جدید هماهنگ شد: «💼 پنل نمایندگی»
 #
 # تغییرات v4:
 #   - صفحه‌ی پرداخت خرید حجم نمایندگی به «فاکتور ریالی» مشترک تبدیل شد
-#     (invoice_text / invoice_kb از auto_confirm.py): کد فاکتور، مبلغ
-#     دقیق به ریال قابل کپی، دکمه‌ی ارسال دستی فیش و لغو فاکتور
+#     (invoice_text / invoice_kb از auto_confirm.py)
 #
 # تغییرات v3:
 #   - ورود به «پنل نمایندگی» کیبورد منوی کاربر رو دوباره تثبیت می‌کنه
-#     (پیام حامل کیبورد با کلید جدا user_menu ثبت میشه و پاک نمیشه)
-#   - بعد از ساخت سرویس مشتری، همه‌چیز تو «یک پیام» میاد:
-#     QR کد بالا، و زیرش مشخصات سرویس + لینک اشتراک
-#   - دکمه‌ی «QR کد» تو جزئیات مشتری هم QR + لینک رو تو یک پیام می‌فرسته
+#   - بعد از ساخت سرویس مشتری، همه‌چیز تو «یک پیام» میاد (QR + مشخصات + لینک)
 #
 # نکته‌ی طراحی: «مشتریِ نماینده» یک کاربر تلگرامی جدا نیست.
 # سرویس زیر حساب خودِ نماینده ثبت میشه (reseller_id = خودِ نماینده).
@@ -65,6 +65,21 @@ except ImportError:  # اگه نصب نبود، لینک فقط به‌صورت 
 _draft = {}  # chat_id -> dict
 
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_]{2,20}$")
+
+
+# ============================================================
+# STYLE HELPERS
+# ============================================================
+
+RLM = "\u200f"
+RLI = "\u2067"   # شروع جزیره‌ی راست‌چین
+PDI = "\u2069"   # پایان جزیره
+LINE = "━━━━━━━━━━━━━━"
+
+
+def _seg(text):
+    """هر تیکه جدا چیده میشه تا عدد و واحد از هم جدا نشن."""
+    return f"{RLI}{text}{PDI}"
 
 
 # ============================================================
@@ -232,17 +247,16 @@ def _unique_of(payment):
 
 def _reseller_menu_markup():
     kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("🛒 خرید حجم نمایندگی", callback_data="res_buy"))
-    kb.add(types.InlineKeyboardButton("🖥 پنل‌های من", callback_data="res_pools"))
-    kb.add(types.InlineKeyboardButton("👥 کاربران من", callback_data="res_customers"))
-    kb.add(types.InlineKeyboardButton("📈 آمار فروش", callback_data="res_stats"))
+    kb.add(types.InlineKeyboardButton("💎 خرید حجم نمایندگی", callback_data="res_buy"))
+    kb.add(types.InlineKeyboardButton("🚀 پنل‌های من", callback_data="res_pools"))
     kb.add(types.InlineKeyboardButton("🏠 منوی اصلی", callback_data="go_home"))
     return kb
 
 
 _MENU_TEXT = (
-    "🤝 <b>پنل نمایندگی</b>\n\n"
-    "از این قسمت می‌تونی حجم نمایندگی بخری، برای مشتری‌هات سرویس بسازی و وضعیت استخرهات رو ببینی."
+    "💼 <b>پنل نمایندگی</b>\n"
+    f"{LINE}\n"
+    "بدون هیچ دانش برنامه‌نویسی، پنل خودت رو بساز و کسب‌وکارت رو شروع کن 🌩"
 )
 
 
@@ -284,10 +298,16 @@ def _show_buy_list(chat_id, message_id):
         return
 
     for plan in plans:
-        kb.add(types.InlineKeyboardButton(f"🤝 {plan['name']}", callback_data=f"resplan:{plan['id']}"))
+        kb.add(types.InlineKeyboardButton(f"{RLM}🚀 {plan['name']}", callback_data=f"resplan:{plan['id']}"))
     kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data="res_menu"))
 
-    render(chat_id, "🤝 <b>خرید حجم نمایندگی</b>\n\nیه پلن انتخاب کن:", kb, message_id)
+    render(
+        chat_id,
+        "💎 <b>خرید حجم نمایندگی</b>\n"
+        f"{LINE}\n"
+        "یکی از سرویس‌ها رو انتخاب کن 👇",
+        kb, message_id
+    )
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "res_buy")
@@ -320,28 +340,30 @@ def _show_plan(chat_id, message_id, plan_id):
 
     kb = types.InlineKeyboardMarkup()
     for tier in tiers:
-        kb.add(types.InlineKeyboardButton(
-            f"📦 {_fmt_gb(tier['volume_gb'])}GB — {tier['price']:,} تومان",
-            callback_data=f"respaytier:{tier['id']}"
-        ))
+        text = (
+            f"{RLM}📦 "
+            f"{_seg(_fmt_gb(tier['volume_gb']) + ' گیگ')} ┃ "
+            f"{_seg(format(tier['price'], ',') + ' تومان')}"
+        )
+        kb.add(types.InlineKeyboardButton(text, callback_data=f"respaytier:{tier['id']}"))
     if has_custom:
-        kb.add(types.InlineKeyboardButton("💬 حجم دلخواه", callback_data=f"rescustomvol:{plan_id}"))
+        kb.add(types.InlineKeyboardButton("✨ حجم دلخواه", callback_data=f"rescustomvol:{plan_id}"))
     kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data="res_buy"))
 
-    lines = [f"🤝 <b>{plan['name']}</b>\n"]
+    lines = [f"💎 <b>{plan['name']}</b>", LINE]
     if not tiers and not has_custom:
         lines.append("📭 فعلاً هیچ گزینه‌ی خریدی براش تعریف نشده.")
     else:
         if tiers:
-            lines.append("یکی از حجم‌های آماده رو انتخاب کن:")
+            lines.append("📦 یکی از حجم‌های آماده رو انتخاب کن 👇")
         if has_custom:
             lines.append(
-                f"یا «💬 حجم دلخواه» (حداقل {_fmt_gb(plan['custom_min_gb'] or 300)} گیگ، "
+                f"✨ یا حجم دلخواه (حداقل {_fmt_gb(plan['custom_min_gb'] or 300)} گیگ، "
                 f"هر گیگ {plan['price_per_gb']:,} تومان)"
             )
-    lines.append(
-        "\n⏳ بدون محدودیت زمانی. با هر خرید بیشتر، حجم به استخر قبلیت اضافه میشه (جمع میشه)."
-    )
+    lines.append(LINE)
+    lines.append("♾ بدون محدودیت زمانی")
+    lines.append("➕ هر خرید جدید به حجم قبلیت اضافه میشه")
 
     render(chat_id, "\n".join(lines), kb, message_id)
     return True
@@ -436,8 +458,8 @@ def rescustomvol_start(call):
 
     render(
         chat_id,
-        f"💬 چند گیگ می‌خوای؟ (فقط عدد، حداقل {_fmt_gb(min_gb)} گیگ)\n\n"
-        f"هر گیگ: {plan['price_per_gb']:,} تومان",
+        f"✨ چند گیگ می‌خوای؟ (فقط عدد، حداقل {_fmt_gb(min_gb)} گیگ)\n\n"
+        f"💰 هر گیگ: {plan['price_per_gb']:,} تومان",
         kb, call.message.message_id
     )
     bot.register_next_step_handler_by_chat_id(chat_id, _customvol_amount, plan_id)
@@ -660,20 +682,35 @@ def res_pools(call):
     kb = types.InlineKeyboardMarkup()
 
     if not pools:
-        kb.add(types.InlineKeyboardButton("🛒 خرید حجم نمایندگی", callback_data="res_buy"))
+        kb.add(types.InlineKeyboardButton("💎 خرید حجم نمایندگی", callback_data="res_buy"))
         kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data="res_menu"))
-        render(call.message.chat.id, "📭 هنوز هیچ استخر حجمی نداری.", kb, call.message.message_id)
+        render(
+            call.message.chat.id,
+            "🚀 <b>پنل‌های من</b>\n"
+            f"{LINE}\n"
+            "📭 هنوز هیچ پنلی نداری.\n"
+            "با خرید حجم نمایندگی اولین پنلت ساخته میشه 👇",
+            kb, call.message.message_id
+        )
         return
 
+    total_balance = 0
     for pool in pools:
-        icon = "🟢" if pool["active"] and (pool["balance"] or 0) > 0 else "🔴"
-        kb.add(types.InlineKeyboardButton(
-            f"{icon} {_pool_label(pool)} — {_fmt_gb(pool['balance'])}GB",
-            callback_data=f"respool:{pool['id']}"
-        ))
+        balance = pool["balance"] or 0
+        total_balance += balance
+        icon = "🟢" if pool["active"] and balance > 0 else "🔴"
+        text = f"{RLM}{icon} {_pool_label(pool)} ┃ {_seg(_fmt_gb(balance) + ' گیگ')}"
+        kb.add(types.InlineKeyboardButton(text, callback_data=f"respool:{pool['id']}"))
     kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data="res_menu"))
 
-    render(call.message.chat.id, "🖥 <b>پنل‌های من</b>\n\nروی هرکدوم بزن:", kb, call.message.message_id)
+    render(
+        call.message.chat.id,
+        "🚀 <b>پنل‌های من</b>\n"
+        f"{LINE}\n"
+        f"💾 مجموع حجم باقی‌مانده: <b>{_fmt_gb(total_balance)} گیگ</b>\n"
+        "👇 یکی از پنل‌ها رو انتخاب کن",
+        kb, call.message.message_id
+    )
 
 
 def _pool_customer_stats(pool):
@@ -1332,7 +1369,8 @@ def resnew_confirm(call):
 
 
 # ============================================================
-# MY CUSTOMERS
+# MY CUSTOMERS  (از منو برداشته شده، ولی دکمه‌های «بازگشت» قدیمی
+# هنوز به اینجا برمی‌گردن؛ پس هندلرها نگه داشته شدن)
 # ============================================================
 
 @bot.callback_query_handler(func=lambda call: call.data == "res_customers")
@@ -1610,14 +1648,14 @@ def resdel_go(call):
         db_execute("DELETE FROM services WHERE id=?", (service_id,))
         bot.answer_callback_query(call.id, "🗑 حذف شد.")
 
-        kb.add(types.InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="res_customers"))
+        kb.add(types.InlineKeyboardButton("🔙 بازگشت به پنل‌ها", callback_data="res_pools"))
         render(call.message.chat.id, "✅ سرویس حذف شد.", kb, call.message.message_id)
     except Exception as e:
         _report_error(call, "حذف سرویس", e)
 
 
 # ============================================================
-# STATS
+# STATS  (از منو برداشته شده؛ هندلر برای دکمه‌های قدیمی نگه داشته شد)
 # ============================================================
 
 @bot.callback_query_handler(func=lambda call: call.data == "res_stats")
