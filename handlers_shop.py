@@ -13,6 +13,13 @@
 #     پرداخت خطای 409 می‌گرفتیم)
 #   - [ظاهر جدید] دکمه‌ی هر پلن با قالب یکسان:
 #     💎 60 گیگ ┃ 360,000 تومان ┃ 60 روز
+#   - [ظاهر جدید] دکمه‌ی پنل‌ها فقط اسم پنل
+#   - [سرویس‌های من] سرویس‌های مشتری‌های نماینده (reseller_id) نمایش
+#     داده نمیشن؛ فقط خریدهای خود ربات و تست رایگان
+#   - [سرویس‌های من] به‌جای حجم/مدت، اسمی که کاربر انتخاب کرده نمایش
+#     داده میشه (در لیست و عنوان جزئیات)
+#   - [حذف تمیز] اگه سرویس روی پنل وجود نداشت (مثلاً ادمین از پنل
+#     پاکش کرده)، کاربر همیشه می‌تونه از ربات حذفش کنه
 # ============================================================
 import re
 from datetime import datetime
@@ -83,6 +90,12 @@ def _ensure_menu_keyboard(chat_id, telegram_id):
         pass
 
 
+def _is_not_found(result):
+    """True اگه خطای پنل یعنی این کاربر روی پنل وجود نداره."""
+    err = str((result or {}).get("error", "")).lower()
+    return any(k in err for k in ("404", "not found", "not exist", "یافت نشد", "پیدا نشد"))
+
+
 # ============================================================
 # STYLE HELPERS — قالب دکمه‌ی پلن‌ها
 # ============================================================
@@ -121,7 +134,7 @@ def panels_keyboard():
     for panel in panels:
         kb.add(
             types.InlineKeyboardButton(
-                panel['name'],
+                f"{RLM}{panel['name']}",
                 callback_data=f"buypanel:{panel['id']}"
             )
         )
@@ -153,8 +166,9 @@ def show_panels(chat_id, message_id=None):
         return
     new_id = _screen(
         chat_id,
-        "🖥 <b>انتخاب پنل</b>\n\n"
-        "لطفاً یکی از پنل‌های زیر را انتخاب کنید:",
+        "🖥 <b>انتخاب سرویس</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        "💎 یکی از سرویس‌ها رو انتخاب کن 👇",
         kb,
         message_id
     )
@@ -495,16 +509,29 @@ def service_label(service):
     return f"{volume}GB {total_duration}روزه"
 
 
+def _short_name(service):
+    """نامی که کاربر خودش انتخاب کرده، بدون پیشوند virangarvpn."""
+    username = service["username"] or ""
+    for prefix in (USERNAME_PREFIX, USERNAME_PREFIX.replace(".", "_")):
+        if username.startswith(prefix):
+            return username[len(prefix):] or username
+    return username or service_label(service)
+
+
 def _services_list_keyboard(services):
     kb = types.InlineKeyboardMarkup()
     for service in services:
         status_icon = "🟢" if service["status"] == "active" else "🔴"
         remaining_days = days_left(service["expires_at"])
-        days_str = f" | {remaining_days} روز مانده" if remaining_days is not None else ""
+        days_str = (
+            f" ┃ {remaining_days} روز"
+            if remaining_days is not None and remaining_days >= 0
+            else ""
+        )
 
         kb.add(
             types.InlineKeyboardButton(
-                f"{status_icon} {service_label(service)}{days_str}",
+                f"{status_icon} {_short_name(service)}{days_str}",
                 callback_data=f"service:{service['id']}"
             )
         )
@@ -515,12 +542,14 @@ def _services_list_keyboard(services):
 
 
 def _get_user_services(telegram_id):
+    """فقط سرویس‌های خرید از خود ربات و تست رایگان؛ مشتری‌های نماینده نه."""
     user_id = internal_user_id(telegram_id)
     return db_execute("""
     SELECT services.*, plans.name AS plan_name, plans.duration AS plan_duration
     FROM services
     LEFT JOIN plans ON plans.id=services.plan_id
     WHERE services.user_id=?
+      AND (services.reseller_id IS NULL OR services.reseller_id=0)
     ORDER BY services.id DESC
     """, (user_id,), fetchall=True)
 
@@ -551,7 +580,7 @@ def _no_service_markup():
     return kb
 
 
-@bot.message_handler(func=lambda m: m.text == "🛡 سرویس‌های من")
+@bot.message_handler(func=lambda m: m.text == "🔐 سرویس‌های من")
 def my_services(message):
     cc.drop(message)  # پیام دکمه‌ی منو پاک بشه
     _ensure_menu_keyboard(message.chat.id, message.from_user.id)
@@ -570,7 +599,7 @@ def my_services(message):
 
     cc.show(
         message.chat.id,
-        "🛡 <b>سرویس‌های من</b>\n\n"
+        "🔐 <b>سرویس‌های من</b>\n\n"
         "یکی از سرویس‌های زیر را انتخاب کن:",
         reply_markup=kb,
         parse_mode="HTML"
@@ -594,7 +623,7 @@ def services_back(call):
     kb = _services_list_keyboard(services)
 
     bot.edit_message_text(
-        "🛡 <b>سرویس‌های من</b>\n\n"
+        "🔐 <b>سرویس‌های من</b>\n\n"
         "یکی از سرویس‌های زیر را انتخاب کن:",
         call.message.chat.id,
         call.message.message_id,
@@ -656,8 +685,10 @@ def service_details(call):
     service_id = int(call.data.split(":")[1])
     user_id = internal_user_id(call.from_user.id)
 
+    # panel_id: اول از خود سرویس (برای تست رایگان هم کار کنه)، بعد از پلن
     service = db_execute("""
-    SELECT services.*, plans.name AS plan_name, plans.panel_id AS panel_id
+    SELECT services.*, plans.name AS plan_name,
+           COALESCE(services.panel_id, plans.panel_id) AS panel_id
     FROM services
     LEFT JOIN plans ON plans.id=services.plan_id
     WHERE services.id=? AND services.user_id=?
@@ -680,7 +711,11 @@ def service_details(call):
     panel = _get_panel_for_service(service)
 
     if panel and service["username"]:
-        usage = pasarguard_get_user_usage(panel, service["username"])
+        try:
+            usage = pasarguard_get_user_usage(panel, service["username"])
+        except Exception as e:
+            usage = {"success": False, "error": str(e)}
+
         if usage.get("success"):
             used_volume = round(usage["used_gb"], 2)
             if usage.get("data_limit_gb"):
@@ -688,6 +723,11 @@ def service_details(call):
             db_execute(
                 "UPDATE services SET used_volume=?, volume=? WHERE id=?",
                 (used_volume, total_volume, service_id)
+            )
+        elif _is_not_found(usage):
+            live_note = (
+                "\n⚠️ این سرویس روی سرور وجود ندارد (احتمالاً حذف شده). "
+                "می‌تونی با دکمه‌ی «حذف سرویس» از لیستت پاکش کنی."
             )
         else:
             live_note = "\n⚠️ دریافت مصرف زنده از پنل ناموفق بود؛ آخرین مقدار ذخیره‌شده نمایش داده می‌شود."
@@ -710,7 +750,7 @@ def service_details(call):
         days_text = f"{remaining_days} روز"
 
     text = (
-        f"🛡 <b>{service_label(service)}</b>\n\n"
+        f"🔐 <b>{_short_name(service)}</b>\n\n"
         f"👤 نام کاربری: <code>{service['username'] or '---'}</code>\n"
         f"📌 وضعیت: {status_text}\n"
         f"⏳ زمان باقی‌مانده: {days_text}\n\n"
@@ -817,7 +857,8 @@ def delete_service_confirm(call):
     user_id = internal_user_id(call.from_user.id)
 
     service = db_execute("""
-    SELECT services.*, plans.panel_id AS panel_id
+    SELECT services.*,
+           COALESCE(services.panel_id, plans.panel_id) AS panel_id
     FROM services
     LEFT JOIN plans ON plans.id=services.plan_id
     WHERE services.id=? AND services.user_id=?
@@ -830,11 +871,16 @@ def delete_service_confirm(call):
     panel_warning = ""
     panel = _get_panel_for_service(service)
     if panel and service["username"]:
-        result = pasarguard_delete_service(panel, service["username"])
-        if not result.get("success"):
+        try:
+            result = pasarguard_delete_service(panel, service["username"])
+        except Exception as e:
+            result = {"success": False, "error": str(e)}
+
+        # اگه روی پنل نبود یعنی از قبل حذف شده؛ هشدار لازم نیست
+        if not result.get("success") and not _is_not_found(result):
             panel_warning = (
-                f"\n\n⚠️ توجه: حذف از پنل انجام نشد ({result.get('error')})."
-                "\nاحتمالاً این سرویس از قبل روی پنل وجود نداشته است."
+                "\n\n⚠️ سرویس از ربات حذف شد، ولی حذف از پنل انجام نشد. "
+                "اگه مشکل داشتی به پشتیبانی بگو."
             )
 
     db_execute("DELETE FROM services WHERE id=?", (service_id,))
@@ -852,7 +898,7 @@ def delete_service_confirm(call):
 
     kb = _services_list_keyboard(services)
     bot.edit_message_text(
-        f"🛡 <b>سرویس‌های من</b>\n\n"
+        f"🔐 <b>سرویس‌های من</b>\n\n"
         f"یکی از سرویس‌های زیر را انتخاب کن:{panel_warning}",
         call.message.chat.id,
         call.message.message_id,
