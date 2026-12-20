@@ -1,5 +1,5 @@
 # ============================================================
-# handlers_reseller.py  [نسخه‌ی v6 + فاکتور ریالی کارت‌به‌کارت]
+# handlers_reseller.py  [نسخه‌ی v7 + فاکتور ریالی کارت‌به‌کارت]
 # پنل نمایندگی از دید کاربر:
 #   - خرید حجم نمایندگی (کارت به کارت: فاکتور ریالی + تایید خودکار با
 #     پیامک بانک، یا دستی با عکس رسید + تأیید ادمین وقتی گوشی آفلاینه)
@@ -7,9 +7,17 @@
 #   - ساخت سرویس برای مشتری (نام / حجم / مدت / دستگاه + QR کد)
 #   - مشتری‌ها از داخل هر پنل دیده میشن
 #
+# تغییرات v7:
+#   - صفحه‌ی مشتری: دکمه‌ی «🔄 تمدید» (افزودن روز) و «➕ افزایش حجم»
+#     (افزودن گیگ) با گزینه‌های سریع + عدد دلخواه + تأییدیه
+#   - تمدید/افزایش حجم اول روی پنل اعمال میشه و بعد دیتابیس آپدیت میشه
+#   - حساب‌وکتاب استخر مثل قبل «قطره‌ای» و بر اساس مصرف واقعیه
+#     (کارش با reseller_billing هست)؛ برای تمدید باید موجودی استخر > 0
+#     باشه و برای افزایش حجم، گیگ اضافه‌شده نباید از موجودی استخر بیشتر باشه
+#   - مشتری منقضی‌شده دیگه «فعال» نشون داده نمیشه
+#
 # تغییرات v6:
 #   - منوی اصلی نمایندگی فقط دو دکمه: خرید حجم + پنل‌های من
-#     («کاربران من» و «آمار» از منو برداشته شد)
 #   - ظاهر جدید: منوی اصلی، صفحه‌ی خرید حجم، لیست پنل‌های من
 #
 # تغییرات v5:
@@ -51,6 +59,8 @@ from pasarguard_api import (
     pasarguard_set_status,
     pasarguard_delete_service,
     pasarguard_get_user_usage,
+    pasarguard_apply_renewal,
+    pasarguard_apply_volume_increase,
 )
 from auto_confirm import prepare_card_payment, invoice_text, invoice_kb
 import chat_clean as cc
@@ -1410,7 +1420,8 @@ def _days_left(expires_at):
         return None
 
 
-def _render_customer_detail(chat_id, service_id, owner_user_id, message_id=None, back_cb="res_customers"):
+def _render_customer_detail(chat_id, service_id, owner_user_id, message_id=None,
+                            back_cb="res_customers", note=None):
     svc = db_execute(
         "SELECT * FROM services WHERE id=? AND reseller_id=?",
         (service_id, owner_user_id), fetchone=True
@@ -1420,8 +1431,6 @@ def _render_customer_detail(chat_id, service_id, owner_user_id, message_id=None,
         kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data=back_cb))
         render(chat_id, "❌ این سرویس دیگه وجود نداره.", kb, message_id)
         return
-
-    status_label = "🟢 فعال" if svc["status"] == "active" else "🔴 غیرفعال"
 
     used = svc["used_volume"] or 0
     total = svc["volume"] or 0
@@ -1435,7 +1444,18 @@ def _render_customer_detail(chat_id, service_id, owner_user_id, message_id=None,
     else:
         days_text = f"{days_left} روز"
 
+    if svc["status"] != "active":
+        status_label = "🔴 غیرفعال"
+    elif days_left is not None and days_left < 0:
+        status_label = "🟠 منقضی‌شده (نیاز به تمدید)"
+    else:
+        status_label = "🟢 فعال"
+
     kb = types.InlineKeyboardMarkup()
+    kb.row(
+        types.InlineKeyboardButton("🔄 تمدید", callback_data=f"resren:{service_id}:{back_cb}"),
+        types.InlineKeyboardButton("➕ افزایش حجم", callback_data=f"resvol:{service_id}:{back_cb}"),
+    )
     kb.row(
         types.InlineKeyboardButton("🔄 بروزرسانی مصرف", callback_data=f"rescustrefresh:{service_id}:{back_cb}"),
         types.InlineKeyboardButton("📱 QR کد", callback_data=f"resqr:{service_id}"),
@@ -1458,6 +1478,8 @@ def _render_customer_detail(chat_id, service_id, owner_user_id, message_id=None,
         f"باقیمونده: {_fmt_gb(remaining)} GB\n\n"
         f"🔗 لینک اشتراک:\n<code>{svc['config'] or '---'}</code>"
     )
+    if note:
+        text += f"\n\n{note}"
     render(chat_id, text, kb, message_id)
 
 
@@ -1469,6 +1491,7 @@ def rescust_detail(call):
         back_cb = parts[2] if len(parts) > 2 else "res_customers"
         user_id = internal_user_id(call.from_user.id)
         bot.answer_callback_query(call.id)
+        bot.clear_step_handler_by_chat_id(call.message.chat.id)
         _render_customer_detail(call.message.chat.id, service_id, user_id, call.message.message_id, back_cb)
     except Exception as e:
         _report_error(call, "جزئیات مشتری", e)
@@ -1584,6 +1607,433 @@ def resresume(call):
     except Exception as e:
         _report_error(call, "فعال کردن", e)
 
+
+# ============================================================
+# CUSTOMER RENEW  (تمدید مشتری = اضافه کردن روز)
+# ============================================================
+
+RENEW_DAY_PRESETS = (30, 60, 90)
+VOLUME_PRESETS = (10, 20, 50, 100)
+
+
+def _split_cb3(data):
+    """callback به شکل  action:service_id:value[:back_cb]"""
+    parts = data.split(":", 3)
+    service_id = int(parts[1])
+    value = parts[2]
+    back_cb = parts[3] if len(parts) > 3 else "res_customers"
+    return service_id, value, back_cb
+
+
+def _owned_customer(service_id, telegram_id):
+    user_id = internal_user_id(telegram_id)
+    svc = db_execute(
+        "SELECT * FROM services WHERE id=? AND reseller_id=?",
+        (service_id, user_id), fetchone=True
+    )
+    return user_id, svc
+
+
+def _customer_pool(svc):
+    return db_execute(
+        "SELECT * FROM reseller_panels WHERE user_id=? AND panel_id=?",
+        (svc["reseller_id"], svc["panel_id"]), fetchone=True
+    )
+
+
+def _show(chat_id, text, kb, message_id=None):
+    """اگه message_id داریم همون پیام رو ادیت می‌کنه، وگرنه صفحه‌ی فعلی."""
+    if message_id:
+        render(chat_id, text, kb, message_id)
+    else:
+        _edit_screen(chat_id, text, kb)
+
+
+def _renew_menu(chat_id, svc, back_cb, message_id=None):
+    sid = svc["id"]
+    pool = _customer_pool(svc)
+    balance = (pool["balance"] or 0) if pool else 0
+
+    days_left = _days_left(svc["expires_at"])
+    if days_left is None:
+        days_text = "نامشخص"
+    elif days_left < 0:
+        days_text = "منقضی شده ❗️"
+    else:
+        days_text = f"{days_left} روز"
+
+    kb = types.InlineKeyboardMarkup()
+    kb.row(*[
+        types.InlineKeyboardButton(f"{d} روز", callback_data=f"resrenc:{sid}:{d}:{back_cb}")
+        for d in RENEW_DAY_PRESETS
+    ])
+    kb.add(types.InlineKeyboardButton("✍️ مدت دلخواه", callback_data=f"resrenx:{sid}:{back_cb}"))
+    kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data=f"rescust:{sid}:{back_cb}"))
+
+    _show(
+        chat_id,
+        f"🔄 <b>تمدید {svc['username']}</b>\n"
+        f"{LINE}\n"
+        f"⏳ زمان باقی‌مانده: {days_text}\n"
+        f"💎 موجودی پنل: {_fmt_gb(balance)} گیگ\n"
+        f"{LINE}\n"
+        "👇 مدت تمدید رو انتخاب کن\n"
+        "ℹ️ تمدید فقط زمان اضافه می‌کنه؛ برای حجم از «➕ افزایش حجم» استفاده کن.",
+        kb, message_id
+    )
+
+
+def _renew_confirm(chat_id, svc, days, back_cb, message_id=None):
+    sid = svc["id"]
+    kb = types.InlineKeyboardMarkup()
+    kb.row(
+        types.InlineKeyboardButton("✅ تأیید", callback_data=f"resrenok:{sid}:{days}:{back_cb}"),
+        types.InlineKeyboardButton("❌ انصراف", callback_data=f"resren:{sid}:{back_cb}"),
+    )
+    _show(
+        chat_id,
+        "🔄 <b>تأیید تمدید</b>\n"
+        f"{LINE}\n"
+        f"👤 مشتری: <code>{_esc(str(svc['username']))}</code>\n"
+        f"⏳ مدت: <b>{days} روز</b>\n"
+        f"{LINE}\n"
+        "اگه سرویس هنوز اعتبار داره، روزها به تاریخ انقضای فعلی اضافه میشه؛ "
+        "اگه منقضی شده، از امروز حساب میشه.\n\n"
+        "تأیید می‌کنی؟",
+        kb, message_id
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("resren:"))
+def resren_start(call):
+    try:
+        service_id, back_cb = _split_cb(call.data)
+        _, svc = _owned_customer(service_id, call.from_user.id)
+        if not svc:
+            bot.answer_callback_query(call.id, "پیدا نشد.", show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+        bot.clear_step_handler_by_chat_id(call.message.chat.id)
+        _renew_menu(call.message.chat.id, svc, back_cb, call.message.message_id)
+    except Exception as e:
+        _report_error(call, "تمدید مشتری", e)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("resrenc:"))
+def resren_preset(call):
+    try:
+        service_id, value, back_cb = _split_cb3(call.data)
+        days = int(value)
+        _, svc = _owned_customer(service_id, call.from_user.id)
+        if not svc or days <= 0 or days > 3650:
+            bot.answer_callback_query(call.id, "پیدا نشد.", show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+        _renew_confirm(call.message.chat.id, svc, days, back_cb, call.message.message_id)
+    except Exception as e:
+        _report_error(call, "تمدید مشتری", e)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("resrenx:"))
+def resren_custom_ask(call):
+    try:
+        service_id, back_cb = _split_cb(call.data)
+        _, svc = _owned_customer(service_id, call.from_user.id)
+        if not svc:
+            bot.answer_callback_query(call.id, "پیدا نشد.", show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data=f"resren:{service_id}:{back_cb}"))
+        render(
+            call.message.chat.id,
+            "✍️ مدت تمدید رو به روز بفرست (فقط عدد، ۱ تا ۳۶۵۰):",
+            kb, call.message.message_id
+        )
+        bot.register_next_step_handler_by_chat_id(
+            call.message.chat.id, resren_custom_got, service_id, back_cb
+        )
+    except Exception as e:
+        _report_error(call, "تمدید مشتری", e)
+
+
+def resren_custom_got(message, service_id, back_cb):
+    chat_id = message.chat.id
+    cc.drop(message)
+
+    _, svc = _owned_customer(service_id, message.from_user.id)
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data=f"resren:{service_id}:{back_cb}"))
+
+    if not svc:
+        _edit_screen(chat_id, "❌ این سرویس دیگه وجود نداره.", kb)
+        return
+
+    text = (message.text or "").strip()
+    if not text.isdigit() or int(text) <= 0 or int(text) > 3650:
+        _edit_screen(chat_id, "❌ فقط عدد روز (بین ۱ تا ۳۶۵۰) بفرست:", kb)
+        bot.register_next_step_handler_by_chat_id(chat_id, resren_custom_got, service_id, back_cb)
+        return
+
+    _renew_confirm(chat_id, svc, int(text), back_cb)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("resrenok:"))
+def resren_do(call):
+    try:
+        service_id, value, back_cb = _split_cb3(call.data)
+        days = int(value)
+        user_id, svc = _owned_customer(service_id, call.from_user.id)
+        chat_id, message_id = call.message.chat.id, call.message.message_id
+
+        if not svc:
+            bot.answer_callback_query(call.id, "پیدا نشد.", show_alert=True)
+            return
+        # callback_data قابل دست‌کاریه؛ دوباره چک می‌کنیم
+        if days <= 0 or days > 3650:
+            bot.answer_callback_query(call.id, "مدت نامعتبر.", show_alert=True)
+            return
+
+        pool = _customer_pool(svc)
+        if not pool or (pool["balance"] or 0) <= 0:
+            bot.answer_callback_query(
+                call.id, "❌ موجودی این پنل تموم شده، اول شارژش کن.", show_alert=True
+            )
+            return
+
+        panel = _svc_panel(svc)
+        if not panel or not svc["username"]:
+            bot.answer_callback_query(call.id, "❌ اطلاعات پنل این سرویس ناقصه.", show_alert=True)
+            return
+
+        bot.answer_callback_query(call.id, "⏳ در حال تمدید...")
+        bot.clear_step_handler_by_chat_id(chat_id)
+
+        result = pasarguard_apply_renewal(panel, svc["username"], 0, days)
+        if not result.get("success"):
+            _render_customer_detail(
+                chat_id, service_id, user_id, message_id, back_cb,
+                note=f"❌ تمدید روی پنل ناموفق بود:\n<code>{_esc(str(result.get('error')))}</code>"
+            )
+            return
+
+        new_total = round(result["data_limit_gb"], 2)
+        new_expiry = datetime.utcfromtimestamp(result["expire"]).strftime("%Y-%m-%d %H:%M:%S")
+
+        db_execute("""
+        UPDATE services
+        SET volume=?, expires_at=?, duration=COALESCE(duration, 0) + ?,
+            status='active', updated_at=?
+        WHERE id=?
+        """, (new_total, new_expiry, days, now(), service_id))
+
+        _render_customer_detail(
+            chat_id, service_id, user_id, message_id, back_cb,
+            note=f"✅ تمدید انجام شد: {days} روز اضافه شد.\n📅 انقضای جدید: <code>{new_expiry}</code>"
+        )
+    except Exception as e:
+        _report_error(call, "تمدید مشتری", e)
+
+
+# ============================================================
+# CUSTOMER ADD VOLUME  (افزایش حجم مشتری = اضافه کردن گیگ)
+# ============================================================
+
+def _volume_menu(chat_id, svc, back_cb, message_id=None):
+    sid = svc["id"]
+    pool = _customer_pool(svc)
+    balance = (pool["balance"] or 0) if pool else 0
+
+    used = svc["used_volume"] or 0
+    total = svc["volume"] or 0
+    remaining = max(0, total - used)
+
+    kb = types.InlineKeyboardMarkup()
+    kb.row(*[
+        types.InlineKeyboardButton(f"{v} گیگ", callback_data=f"resvolc:{sid}:{v}:{back_cb}")
+        for v in VOLUME_PRESETS
+    ])
+    kb.add(types.InlineKeyboardButton("✍️ حجم دلخواه", callback_data=f"resvolx:{sid}:{back_cb}"))
+    kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data=f"rescust:{sid}:{back_cb}"))
+
+    _show(
+        chat_id,
+        f"➕ <b>افزایش حجم {svc['username']}</b>\n"
+        f"{LINE}\n"
+        f"📊 حجم باقی‌مانده مشتری: {_fmt_gb(remaining)} گیگ\n"
+        f"💎 موجودی پنل: {_fmt_gb(balance)} گیگ\n"
+        f"{LINE}\n"
+        "👇 مقدار حجم اضافه رو انتخاب کن",
+        kb, message_id
+    )
+
+
+def _volume_confirm(chat_id, svc, volume, back_cb, message_id=None):
+    sid = svc["id"]
+    kb = types.InlineKeyboardMarkup()
+    kb.row(
+        types.InlineKeyboardButton("✅ تأیید", callback_data=f"resvolok:{sid}:{volume:g}:{back_cb}"),
+        types.InlineKeyboardButton("❌ انصراف", callback_data=f"resvol:{sid}:{back_cb}"),
+    )
+    _show(
+        chat_id,
+        "➕ <b>تأیید افزایش حجم</b>\n"
+        f"{LINE}\n"
+        f"👤 مشتری: <code>{_esc(str(svc['username']))}</code>\n"
+        f"📦 حجم اضافه: <b>{_fmt_gb(volume)} گیگ</b>\n"
+        f"{LINE}\n"
+        "تاریخ انقضا تغییر نمی‌کنه، و مصرف واقعی مشتری مثل قبل از موجودی پنلت کم میشه.\n\n"
+        "تأیید می‌کنی؟",
+        kb, message_id
+    )
+
+
+def _parse_volume(value):
+    try:
+        volume = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(volume) or volume <= 0 or volume > 100000:
+        return None
+    return volume
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("resvol:"))
+def resvol_start(call):
+    try:
+        service_id, back_cb = _split_cb(call.data)
+        _, svc = _owned_customer(service_id, call.from_user.id)
+        if not svc:
+            bot.answer_callback_query(call.id, "پیدا نشد.", show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+        bot.clear_step_handler_by_chat_id(call.message.chat.id)
+        _volume_menu(call.message.chat.id, svc, back_cb, call.message.message_id)
+    except Exception as e:
+        _report_error(call, "افزایش حجم مشتری", e)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("resvolc:"))
+def resvol_preset(call):
+    try:
+        service_id, value, back_cb = _split_cb3(call.data)
+        volume = _parse_volume(value)
+        _, svc = _owned_customer(service_id, call.from_user.id)
+        if not svc or volume is None:
+            bot.answer_callback_query(call.id, "پیدا نشد.", show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+        _volume_confirm(call.message.chat.id, svc, volume, back_cb, call.message.message_id)
+    except Exception as e:
+        _report_error(call, "افزایش حجم مشتری", e)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("resvolx:"))
+def resvol_custom_ask(call):
+    try:
+        service_id, back_cb = _split_cb(call.data)
+        _, svc = _owned_customer(service_id, call.from_user.id)
+        if not svc:
+            bot.answer_callback_query(call.id, "پیدا نشد.", show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data=f"resvol:{service_id}:{back_cb}"))
+        render(
+            call.message.chat.id,
+            "✍️ چند گیگ اضافه کنم؟ (فقط عدد)",
+            kb, call.message.message_id
+        )
+        bot.register_next_step_handler_by_chat_id(
+            call.message.chat.id, resvol_custom_got, service_id, back_cb
+        )
+    except Exception as e:
+        _report_error(call, "افزایش حجم مشتری", e)
+
+
+def resvol_custom_got(message, service_id, back_cb):
+    chat_id = message.chat.id
+    cc.drop(message)
+
+    _, svc = _owned_customer(service_id, message.from_user.id)
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data=f"resvol:{service_id}:{back_cb}"))
+
+    if not svc:
+        _edit_screen(chat_id, "❌ این سرویس دیگه وجود نداره.", kb)
+        return
+
+    volume = _parse_volume((message.text or "").strip().replace(",", "."))
+    if volume is None:
+        _edit_screen(chat_id, "❌ فقط عدد بزرگ‌تر از صفر بفرست:", kb)
+        bot.register_next_step_handler_by_chat_id(chat_id, resvol_custom_got, service_id, back_cb)
+        return
+
+    _volume_confirm(chat_id, svc, volume, back_cb)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("resvolok:"))
+def resvol_do(call):
+    try:
+        service_id, value, back_cb = _split_cb3(call.data)
+        volume = _parse_volume(value)
+        user_id, svc = _owned_customer(service_id, call.from_user.id)
+        chat_id, message_id = call.message.chat.id, call.message.message_id
+
+        if not svc or volume is None:
+            bot.answer_callback_query(call.id, "پیدا نشد.", show_alert=True)
+            return
+
+        pool = _customer_pool(svc)
+        balance = (pool["balance"] or 0) if pool else 0
+        if balance <= 0:
+            bot.answer_callback_query(
+                call.id, "❌ موجودی این پنل تموم شده، اول شارژش کن.", show_alert=True
+            )
+            return
+        if volume > balance:
+            bot.answer_callback_query(
+                call.id,
+                f"❌ حجم اضافه نمی‌تونه از موجودی پنل ({_fmt_gb(balance)} گیگ) بیشتر باشه.",
+                show_alert=True
+            )
+            return
+
+        panel = _svc_panel(svc)
+        if not panel or not svc["username"]:
+            bot.answer_callback_query(call.id, "❌ اطلاعات پنل این سرویس ناقصه.", show_alert=True)
+            return
+
+        bot.answer_callback_query(call.id, "⏳ در حال افزایش حجم...")
+        bot.clear_step_handler_by_chat_id(chat_id)
+
+        result = pasarguard_apply_volume_increase(panel, svc["username"], volume)
+        if not result.get("success"):
+            _render_customer_detail(
+                chat_id, service_id, user_id, message_id, back_cb,
+                note=f"❌ افزایش حجم روی پنل ناموفق بود:\n<code>{_esc(str(result.get('error')))}</code>"
+            )
+            return
+
+        new_total = round(result["data_limit_gb"], 2)
+        db_execute(
+            "UPDATE services SET volume=?, updated_at=? WHERE id=?",
+            (new_total, now(), service_id)
+        )
+
+        _render_customer_detail(
+            chat_id, service_id, user_id, message_id, back_cb,
+            note=f"✅ افزایش حجم انجام شد: {_fmt_gb(volume)} گیگ اضافه شد."
+        )
+    except Exception as e:
+        _report_error(call, "افزایش حجم مشتری", e)
+
+
+# ============================================================
+# DELETE CUSTOMER
+# ============================================================
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("resdel_ask:"))
 def resdel_ask(call):
