@@ -1,11 +1,17 @@
 # ============================================================
-# handlers_reseller.py  [نسخه‌ی v4 + فاکتور ریالی کارت‌به‌کارت]
+# handlers_reseller.py  [نسخه‌ی v5 + فاکتور ریالی کارت‌به‌کارت]
 # پنل نمایندگی از دید کاربر:
 #   - خرید حجم نمایندگی (کارت به کارت: فاکتور ریالی + تایید خودکار با
 #     پیامک بانک، یا دستی با عکس رسید + تأیید ادمین وقتی گوشی آفلاینه)
 #   - پنل‌های من = استخرهای حجمی که در هر پنل داره
 #   - ساخت سرویس برای مشتری (نام / حجم / مدت / دستگاه + QR کد)
 #   - کاربران من = لیست سرویس‌هایی که برای مشتری‌هاش ساخته
+#
+# تغییرات v5:
+#   - حذف سرویس مشتری: اگه سرویس روی پنل وجود نداشت (مثلاً از پنل
+#     پاک شده)، همیشه از ربات حذف میشه. اگه پنل خطای دیگه‌ای داد،
+#     دکمه‌ی «حذف اجباری (فقط از ربات)» نشون داده میشه
+#   - متن دکمه‌ی منو با کیبورد جدید هماهنگ شد: «💼 پنل نمایندگی»
 #
 # تغییرات v4:
 #   - صفحه‌ی پرداخت خرید حجم نمایندگی به «فاکتور ریالی» مشترک تبدیل شد
@@ -111,6 +117,12 @@ def _ensure_menu_keyboard(chat_id, telegram_id):
         )
     except Exception:
         traceback.print_exc()
+
+
+def _is_not_found(result):
+    """True اگه خطای پنل یعنی این کاربر روی پنل وجود نداره."""
+    err = str((result or {}).get("error", "")).lower()
+    return any(k in err for k in ("404", "not found", "not exist", "یافت نشد", "پیدا نشد"))
 
 
 def _get_pool(pool_id, owner_user_id):
@@ -234,7 +246,7 @@ _MENU_TEXT = (
 )
 
 
-@bot.message_handler(func=lambda m: m.text == "🤝 پنل نمایندگی")
+@bot.message_handler(func=lambda m: m.text == "💼 پنل نمایندگی")
 def reseller_menu(message):
     bot.clear_step_handler_by_chat_id(message.chat.id)
     cc.drop(message)
@@ -1551,27 +1563,46 @@ def resdel_ask(call):
     )
 
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("resdel_go:"))
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith(("resdel_go:", "resdel_force:"))
+)
 def resdel_go(call):
     try:
+        force = call.data.startswith("resdel_force:")
         service_id = int(call.data.split(":")[1])
         user_id = internal_user_id(call.from_user.id)
-        svc = db_execute("SELECT * FROM services WHERE id=? AND reseller_id=?", (service_id, user_id), fetchone=True)
+        svc = db_execute(
+            "SELECT * FROM services WHERE id=? AND reseller_id=?",
+            (service_id, user_id), fetchone=True
+        )
         if not svc:
             bot.answer_callback_query(call.id, "پیدا نشد.", show_alert=True)
             return
 
         kb = types.InlineKeyboardMarkup()
         panel = _svc_panel(svc)
-        if panel and svc["username"]:
-            result = pasarguard_delete_service(panel, svc["username"])
-            if not result.get("success"):
-                # سرویس از دیتابیس پاک نمیشه تا یتیم تو پنل نمونه
+
+        if panel and svc["username"] and not force:
+            try:
+                result = pasarguard_delete_service(panel, svc["username"])
+            except Exception as e:
+                result = {"success": False, "error": str(e)}
+
+            # اگه روی پنل نبود (قبلاً حذف شده) مشکلی نیست و ادامه میدیم.
+            # فقط اگه خطای واقعیِ پنل بود، گزینه‌ی حذف اجباری نشون میدیم.
+            if not result.get("success") and not _is_not_found(result):
                 bot.answer_callback_query(call.id, "خطا", show_alert=False)
+                kb.add(types.InlineKeyboardButton(
+                    "🧹 حذف اجباری (فقط از ربات)",
+                    callback_data=f"resdel_force:{service_id}"
+                ))
                 kb.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data=f"rescust:{service_id}"))
                 render(
                     call.message.chat.id,
-                    f"❌ حذف از پنل انجام نشد، سرویس دست‌نخورده موند.\n\n<code>{result.get('error')}</code>",
+                    "❌ حذف از پنل انجام نشد.\n\n"
+                    f"<code>{_esc(str(result.get('error')))}</code>\n\n"
+                    "اگه مطمئنی سرویس روی پنل نیست یا دیگه لازمش نداری، "
+                    "می‌تونی فقط از ربات حذفش کنی.",
                     kb, call.message.message_id
                 )
                 return
