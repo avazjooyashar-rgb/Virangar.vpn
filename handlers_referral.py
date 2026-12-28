@@ -511,7 +511,7 @@ def referral_stats(message):
 # ============================================================
 
 @bot.message_handler(commands=["myref"])
-@bot.message_handler(func=lambda m: m.text == "🤝 دعوت دوستان")
+@bot.message_handler(func=lambda m: m.text == "🎉 دعوت دوستان")
 def my_referral(message):
     try:
         if get_setting("ref_enabled", "1") != "1":
