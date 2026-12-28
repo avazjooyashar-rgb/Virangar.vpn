@@ -16,7 +16,7 @@ def _home_markup():
     return kb
 
 
-@bot.message_handler(func=lambda m: m.text == "📚 راهنما")
+@bot.message_handler(func=lambda m: m.text == "📖 راهنما")
 def guide(message):
     cc.drop(message)  # پیام دکمه‌ی منو پاک بشه
     cc.show(
@@ -24,19 +24,19 @@ def guide(message):
         "📚 <b>راهنمای VirangarVPN</b>\n\n"
         "🛒 خرید VPN\n"
         "از بخش خرید، پلن موردنظر را انتخاب کنید.\n\n"
-        "🛡 سرویس‌های من\n"
+        "🔐 سرویس‌های من\n"
         "مشاهده و مدیریت سرویس‌های فعال.\n\n"
-        "💰 کیف پول\n"
+        "👛 کیف پول\n"
         "شارژ حساب و مشاهده تراکنش‌ها.\n\n"
         "🤝 نمایندگی\n"
         "مدیریت پنل و کاربران نمایندگی.\n\n"
-        "🆘 پشتیبانی\n"
+        "🎧 پشتیبانی\n"
         "ایجاد و پیگیری تیکت.",
         reply_markup=_home_markup()
     )
 
 
-@bot.message_handler(func=lambda m: m.text == "⚙️ حساب کاربری")
+@bot.message_handler(func=lambda m: m.text == "👤 حساب کاربری")
 def account(message):
     cc.drop(message)  # پیام دکمه‌ی منو پاک بشه
     user = get_user(message.from_user.id)
@@ -51,6 +51,6 @@ def account(message):
         f"👤 نام کاربری: {username}\n"
         f"💰 موجودی کیف پول: <b>{user['balance']:,}</b> تومان\n"
         f"📅 تاریخ عضویت: {user['created_at']}\n\n"
-        "✨ برای شارژ کیف پول از منوی اصلی وارد بخش «💰 کیف پول» شو.",
+        "✨ برای شارژ کیف پول از منوی اصلی وارد بخش «👛 کیف پول» شو.",
         reply_markup=_home_markup()
     )
