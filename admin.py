@@ -1,3 +1,4 @@
+import re
 # ==================== admin_dashboard ====================
 # داشبورد، کاربران، امنیت، وضعیت سیستم، بکاپ، تنظیمات
 # هر صفحه: «بازگشت» و «منوی اصلی»
@@ -16,7 +17,7 @@ from telebot import types
 from config import bot, SUPER_ADMIN_ID
 from core import (db_execute, now, get_setting, set_setting, get_user,
                   is_admin, is_superadmin, admin_only, admin_only_call,
-                  admin_keyboard)
+                  admin_keyboard, _ibtn)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "virangarvpn.db")
@@ -193,6 +194,7 @@ def px_settings(uid):
 
 DC_SHORTCUTS = {0: "🛒 خرید VPN", 3: "👛 کیف پول", 1: "🔐 سرویس‌های من"}  # اندیس MENU_SHORTCUTS
 DC_DRAFT = {}
+DC_COLORS = {"success": "🟢 سبز", "primary": "🔵 آبی", "danger": "🔴 قرمز", "": "⚪️ بی‌رنگ"}
 
 
 def px_discounts(uid):
@@ -227,35 +229,72 @@ def px_dccode(code_id):
                          ("🗑 حذف", f"px:dcdel:{code_id}")]], "px:discounts")
 
 
-def px_dcpreview(chat_id):
-    d = DC_DRAFT[chat_id]
-    rows = [[(("✅ " if i in d["buttons"] else "▫️ ") + label, f"px:dcbtn:{i}")]
-            for i, label in DC_SHORTCUTS.items()]
-    channel = get_setting("promo_channel", "")
-    rows.append([("🚀 ارسال برای کاربران", "px:dcgo")])
-    rows.append([("📣 ارسال به کانال " + channel, "px:dcch")])
-    if channel:
-        rows.append([("✏️ تغییر کانال", "px:dcchset")])
-    return ("👁 <b>پیش‌نمایش</b>\n\n" + d["text"] + "\n\nدکمه‌های زیر پیام را انتخاب کن:"), \
-        px_kb(rows, f"px:dccode:{d['code_id']}")
+def px_dcpost(code_id):
+    """پست آماده؛ چیزی لازم نیست تایپ بشه."""
+    c = db_execute("SELECT * FROM discount_codes WHERE id=?", (code_id,), fetchone=True)
+    left = (datetime.strptime(c["expires_at"], "%Y-%m-%d %H:%M:%S") - datetime.utcnow()).total_seconds()
+    return ("<blockquote>🔥 تخفیف: <b>{}٪</b>\n"
+            "⏳ اعتبار: <b>{} ساعت</b>\n"
+            "🎟 کد تخفیف: <code>{}</code></blockquote>").format(
+                c["percent"], max(1, round(left / 3600)), html.escape(c["code"]))
+
+
+def px_dcopen(chat_id, code_id):
+    old = DC_DRAFT.get(chat_id, {})
+    for key in ("sample", "panel"):
+        if old.get(key):
+            try:
+                bot.delete_message(chat_id, old[key])
+            except Exception:
+                pass
+    draft = {"code_id": code_id, "text": px_dcpost(code_id), "buttons": [0],
+             "photo": get_setting("promo_photo", "") or None}
+    DC_DRAFT[chat_id] = draft
+    kb = types.InlineKeyboardMarkup()
+    kb.add(_ibtn("🛒 خرید VPN", get_setting("promo_button_color", "success"), callback_data="go_menu:0"))
+    if draft["photo"]:
+        sample = bot.send_photo(chat_id, draft["photo"], caption=draft["text"], reply_markup=kb, parse_mode="HTML")
+    else:
+        sample = bot.send_message(chat_id, draft["text"], reply_markup=kb, parse_mode="HTML")
+    draft["sample"] = sample.message_id
+
+    color = DC_COLORS.get(get_setting("promo_button_color", "success"), "⚪️ بی‌رنگ")
+    rows = [[("📣 کانال " + get_setting("promo_channel", ""), "px:dcch"), ("👥 کاربران", "px:dcgo")],
+            [("🖼 " + ("تغییر عکس" if draft["photo"] else "گذاشتن عکس"), "px:dcphoto"), ("🎨 " + color, "px:dccolor")]]
+    extra = []
+    if draft["photo"]:
+        extra.append(("🗑 حذف عکس", "px:dcnophoto"))
+    if get_setting("promo_channel", ""):
+        extra.append(("✏️ تغییر کانال", "px:dcchset"))
+    if extra:
+        rows.append(extra)
+    draft["panel"] = bot.send_message(chat_id, "👆 همین ارسال بشه؟",
+                                      reply_markup=px_kb(rows, f"px:dccode:{code_id}")).message_id
+
+
+def px_promo_send(target, draft, kb):
+    if draft.get("photo"):
+        bot.send_photo(target, draft["photo"], caption=draft["text"], reply_markup=kb, parse_mode="HTML")
+    else:
+        bot.send_message(target, draft["text"], reply_markup=kb, parse_mode="HTML")
 
 
 def px_to_channel(draft):
     link = f"https://t.me/{bot.get_me().username}"
     kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("🛒 خرید از ربات", url=link))
-    bot.send_message(get_setting("promo_channel", ""), draft["text"] + f"\n\n🤖 {link}",
-                     reply_markup=kb, parse_mode="HTML")
+    kb.add(_ibtn("🛒 خرید از ربات", get_setting("promo_button_color", "success"), url=link))
+    px_promo_send(get_setting("promo_channel", ""), draft, kb)
 
 
 def px_dcbroadcast(admin_chat, draft):
     kb = types.InlineKeyboardMarkup()
     for i in draft["buttons"]:
-        kb.add(types.InlineKeyboardButton(DC_SHORTCUTS[i], callback_data=f"go_menu:{i}"))
+        kb.add(_ibtn(DC_SHORTCUTS[i], get_setting("promo_button_color", "success"),
+                    callback_data=f"go_menu:{i}"))
     sent = failed = 0
     for u in db_execute("SELECT telegram_id FROM users WHERE is_blocked=0", fetchall=True):
         try:
-            bot.send_message(u["telegram_id"], draft["text"], reply_markup=kb, parse_mode="HTML")
+            px_promo_send(u["telegram_id"], draft, kb)
             sent += 1
         except Exception:
             failed += 1
@@ -270,7 +309,7 @@ PX_SCREENS = {"dash": px_dash, "income": px_income, "users": px_users, "security
 PX_BUTTONS = {"📊 داشبورد": "dash", "👥 کاربران": "users", "🛡 امنیت": "security",
               "🔧 وضعیت سیستم": "status", "💾 Backup / Restore": "backup", "⚙️ تنظیمات": "settings",
               "🎟 کد تخفیف": "discounts"}
-PX_SUPER = {"dcedit", "dcch", "dcchset", "discounts", "dcnew", "dccode", "dctoggle", "dcdel", "dcsend", "dcbtn", "dcgo", "backup", "settings", "getbackup", "auto", "maint", "set", "bal", "balok", "block"}
+PX_SUPER = {"dcphoto", "dcnophoto", "dccolor", "dcedit", "dcch", "dcchset", "discounts", "dcnew", "dccode", "dctoggle", "dcdel", "dcsend", "dcbtn", "dcgo", "backup", "settings", "getbackup", "auto", "maint", "set", "bal", "balok", "block"}
 
 
 @bot.message_handler(func=lambda m: m.text in PX_BUTTONS)
@@ -378,19 +417,11 @@ def px_input(message, action, arg):
                    (code, int(text), expires, now()))
         row = db_execute("SELECT id FROM discount_codes WHERE code=?", (code,), fetchone=True)
         px_show(chat_id, px_dccode(row["id"]))
-    elif action == "dcmsg":
-        if not text:
-            return again("❌ فقط متن بفرست:", f"px:dccode:{arg}")
-        c = db_execute("SELECT * FROM discount_codes WHERE id=?", (int(arg),), fetchone=True)
-        left = (datetime.strptime(c["expires_at"], "%Y-%m-%d %H:%M:%S") - datetime.utcnow()).total_seconds()
-        hours = max(1, round(left / 3600))
-        full = (f"{html.escape(text)}\n\n"
-                f"🔥 <b>{c['percent']}٪ تخفیف</b>\n"
-                f"⏳ اعتبار: <b>{hours} ساعت</b> از همین الان\n"
-                f"\n"
-                f"🎟 کد (بزن تا کپی بشه):\n<code>{html.escape(c['code'])}</code>")
-        DC_DRAFT[chat_id] = {"code_id": int(arg), "text": full, "buttons": [0]}
-        px_show(chat_id, px_dcpreview(chat_id))
+    elif action == "dcphoto":
+        if not message.photo:
+            return again("❌ عکس بفرست:", f"px:dccode:{arg}")
+        set_setting("promo_photo", message.photo[-1].file_id)
+        px_dcopen(chat_id, int(arg))
     elif action == "dcedit":
         field, code_id = arg.split("-")
         if not text.isdigit() or (int(text) < 1 and field != "max_total"):
@@ -407,7 +438,7 @@ def px_input(message, action, arg):
         channel = text if text.startswith(("@", "-100")) else "@" + text.split("/")[-1]
         set_setting("promo_channel", channel)
         if chat_id in DC_DRAFT:
-            px_show(chat_id, px_dcpreview(chat_id))
+            px_dcopen(chat_id, DC_DRAFT[chat_id]["code_id"])
     elif action == "set":
         if not text:
             return again("❌ فقط متن بفرست:", "px:settings")
@@ -469,12 +500,29 @@ def px_callback(call):
         db_execute("DELETE FROM discount_codes WHERE id=?", (int(arg),))
         px_show(chat_id, px_discounts(uid), mid)
     elif name == "dcsend":
-        ask("✍️ متن پیام رو بفرست. کد تخفیف خودکار آخرش اضافه می‌شه.", "dcmsg", arg, f"px:dccode:{arg}")
+        px_dcopen(chat_id, int(arg))
     elif name == "dcedit":
         field, code_id = arg.split("-")
         prompt = {"hours": "⏳ از الان چند ساعت معتبر باشه؟", "per_user": "👤 هر نفر چند بار استفاده کنه؟",
                   "max_total": "👥 کلاً چند بار استفاده بشه؟ (۰ یعنی بدون محدودیت)"}[field]
         ask(prompt, "dcedit", arg, f"px:dccode:{code_id}")
+    elif name == "dccolor":
+        if chat_id in DC_DRAFT:
+            colors = list(DC_COLORS)
+            current = get_setting("promo_button_color", "success")
+            index = colors.index(current) if current in colors else 0
+            set_setting("promo_button_color", colors[(index + 1) % len(colors)])
+            px_dcopen(chat_id, DC_DRAFT[chat_id]["code_id"])
+    elif name == "dcphoto":
+        draft = DC_DRAFT.get(chat_id)
+        if draft:
+            ask("🖼 عکس رو بفرست. ذخیره می‌شه و دفعه‌های بعد خودش میاد.", "dcphoto", draft["code_id"],
+                f"px:dccode:{draft['code_id']}")
+    elif name == "dcnophoto":
+        draft = DC_DRAFT.get(chat_id)
+        if draft:
+            set_setting("promo_photo", "")
+            px_dcopen(chat_id, draft["code_id"])
     elif name in ("dcch", "dcchset"):
         draft = DC_DRAFT.get(chat_id)
         if not draft:
@@ -490,17 +538,13 @@ def px_callback(call):
             result = "❌ ارسال نشد. ربات باید ادمین کانال باشه.\n" + html.escape(str(e)[:150])
         bot.send_message(chat_id, result, reply_markup=px_kb(back=f"px:dccode:{draft['code_id']}"),
                          parse_mode="HTML")
-    elif name in ("dcbtn", "dcgo"):
+    elif name in ("dcgo",):
         draft = DC_DRAFT.get(chat_id)
         if not draft:
             return
-        if name == "dcbtn":
-            draft["buttons"] = sorted(set(draft["buttons"]) ^ {int(arg)})
-            px_show(chat_id, px_dcpreview(chat_id), mid)
-        else:
-            DC_DRAFT.pop(chat_id)
-            px_show(chat_id, ("⏳ در حال ارسال...", px_kb(back="px:discounts")), mid)
-            threading.Thread(target=px_dcbroadcast, args=(chat_id, draft), daemon=True).start()
+        DC_DRAFT.pop(chat_id)
+        px_show(chat_id, ("⏳ در حال ارسال...", px_kb(back="px:discounts")), mid)
+        threading.Thread(target=px_dcbroadcast, args=(chat_id, draft), daemon=True).start()
     elif name == "block":
         if not is_superadmin(int(arg)):
             db_execute("UPDATE users SET is_blocked=1-is_blocked, updated_at=? WHERE telegram_id=?",
@@ -5591,16 +5635,36 @@ def _bc_users_count():
 
 def _bc_ask_text(chat_id, message_id):
     m = types.InlineKeyboardMarkup()
+    m.add(types.InlineKeyboardButton("✨ استفاده از قالب آماده", callback_data="bc_template"))
     m.add(types.InlineKeyboardButton("🔙 بازگشت", callback_data="bc_hub"))
     try:
         bot.edit_message_text(
-            "📢 <b>پیام همگانی جدید</b>\n\nمتنی که می‌خوای برای همه ارسال بشه رو بفرست:",
-            chat_id, message_id, reply_markup=m, parse_mode="HTML"
-        )
+            "✍️ <b>پیام جدید</b>\n\n"
+            "متن رو بفرست، یا <b>عکس</b> رو با متن توی کپشنش.\n\n"
+            "قالب‌بندی خود تلگرام حفظ می‌شه: متن رو انتخاب کن و «Bold» یا «Quote» بزن.",
+            chat_id, message_id, reply_markup=m, parse_mode="HTML")
     except Exception:
         pass
     bot.register_next_step_handler_by_chat_id(chat_id, _bc_text_received)
 
+
+BC_TEMPLATE = (
+    "🔑 <b>VirangarVPN</b>\n\n"
+    "<blockquote>🔐 خرید آسان و فعال‌سازی فوری\n"
+    "💬 پشتیبانی و پاسخگویی\n"
+    "🎁 قبل از خرید، رایگان تست کن</blockquote>\n\n"
+    "<b>برای خرید و تست رایگان وارد ربات شو 👇</b>")
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "bc_template")
+@admin_only_call
+def cb_bc_template(call):
+    st = _ensure_bc_state(call)
+    bot.clear_step_handler_by_chat_id(call.message.chat.id)
+    st["text"], st["photo"] = BC_TEMPLATE, None
+    st["rows"] = [[{"text": "🤖 ورود به ربات", "type": "start", "value": ""}]]
+    _bc_render_manage(call.message.chat.id)
+    bot.answer_callback_query(call.id, "برای عکس: «ویرایش» رو بزن و عکس بفرست")
 
 def _bc_hub_markup():
     m = types.InlineKeyboardMarkup()
@@ -5654,16 +5718,15 @@ def cb_bc_hub(call):
 def cb_bc_new(call):
     st = _ensure_bc_state(call)
     chat_id = call.message.chat.id
-    st["text"] = None
+    st["text"], st["photo"] = None, None
     st["rows"] = [[]]
     _bc_ask_text(chat_id, call.message.message_id)
     bot.answer_callback_query(call.id)
 
 
 def _bc_preview_of(text, length=35):
-    text = (text or "").strip().replace("\n", " ")
+    text = html.unescape(re.sub("<[^>]+>", "", text or "")).strip().replace("\n", " ")
     return (text[:length] + "…") if len(text) > length else (text or "—")
-
 
 @bot.callback_query_handler(func=lambda c: c.data == "bc_history")
 @admin_only_call
@@ -5713,12 +5776,25 @@ def cb_bc_hist_view(call):
 def _bc_text_received(message):
     chat_id = message.chat.id
     st = _state__admin_broadcast.get(chat_id)
-    _safe_delete(message)
     if not st or st.get("flow") != "bc":
+        _safe_delete(message)
         return
-    st["text"] = message.text
+    if message.photo:
+        st["photo"] = message.photo[-1].file_id
+        text = message.html_caption or st.get("text") or ""
+    elif message.text and message.text[0] not in "/":
+        text = message.html_text
+    else:
+        bot.register_next_step_handler_by_chat_id(chat_id, _bc_text_received)
+        return
+    _safe_delete(message)
+    if st.get("photo") and len(re.sub("<[^>]+>", "", text)) > 1024:
+        bot.send_message(chat_id, "❌ متن زیر عکس طولانیه (حداکثر ۱۰۲۴ حرف). دوباره بفرست.")
+        st["photo"] = None
+        bot.register_next_step_handler_by_chat_id(chat_id, _bc_text_received)
+        return
+    st["text"] = text
     _bc_render_manage(chat_id)
-
 
 @bot.callback_query_handler(func=lambda c: c.data == "bc_edit_text")
 @admin_only_call
@@ -5741,7 +5817,7 @@ def _bc_render_manage(chat_id):
 
     text = (
         "🚀 <b>ساخت پیام همگانی</b>\n\n"
-        f"{html.escape(st['text'] or '')}\n\n"
+        f"{'🖼 (با عکس)' + chr(10) if st.get('photo') else ''}{st['text'] or ''}\n\n"
         f"🔘 دکمه‌ها:\n{_bc_buttons_desc(st['rows'])}\n\n"
         f"👥 گیرنده‌ها در حال حاضر: {count} نفر"
     )
@@ -5995,6 +6071,26 @@ def cb_bc_type_check(call):
     bot.answer_callback_query(call.id, "✅ اضافه شد")
 
 
+def _bc_send(target, st, markup):
+    if st.get("photo"):
+        return bot.send_photo(target, st["photo"], caption=st["text"], reply_markup=markup, parse_mode="HTML")
+    return bot.send_message(target, st["text"], reply_markup=markup, parse_mode="HTML",
+                            disable_web_page_preview=True)
+
+
+def _bc_channel_markup(rows):
+    """تو کانال فقط دکمه‌ی لینک کار می‌کنه؛ بقیه می‌رن داخل ربات."""
+    home = f"https://t.me/{_get_bot_username()}"
+    color = get_setting("promo_button_color", "success")
+    m = types.InlineKeyboardMarkup()
+    for row in rows:
+        if row:
+            m.row(*[_ibtn(b["text"], color, url=b["value"] if b["type"] == "url" else
+                          home + (f"?start={b['value']}" if b["type"] == "start" and b["value"] else ""))
+                    for b in row])
+    return m
+
+
 def _bc_build_user_markup(rows):
     rows = [r for r in rows if r]
     if not rows:
@@ -6007,19 +6103,19 @@ def _bc_build_user_markup(rows):
         btns = []
         for b in row:
             if b["type"] == "url":
-                btns.append(types.InlineKeyboardButton(b["text"], url=b["value"]))
+                btns.append(_ibtn(b["text"], get_setting("promo_button_color", "success"), url=b["value"]))
             elif b["type"] == "start":
                 if b["value"] and username:
                     # دیپ‌لینک با پارامتر: ربات با /start <param> باز میشه
                     url = f"https://t.me/{username}?start={b['value']}"
-                    btns.append(types.InlineKeyboardButton(b["text"], url=url))
+                    btns.append(_ibtn(b["text"], get_setting("promo_button_color", "success"), url=url))
                 else:
                     # بدون پارامتر: همون /start رو مستقیم تو همون چت اجرا می‌کنه
-                    btns.append(types.InlineKeyboardButton(b["text"], callback_data="go_start"))
+                    btns.append(_ibtn(b["text"], get_setting("promo_button_color", "success"), callback_data="go_start"))
             elif b["type"] == "menu":
-                btns.append(types.InlineKeyboardButton(b["text"], callback_data=f"go_menu:{b['value']}"))
+                btns.append(_ibtn(b["text"], get_setting("promo_button_color", "success"), callback_data=f"go_menu:{b['value']}"))
             elif b["type"] == "check_join":
-                btns.append(types.InlineKeyboardButton(b["text"], callback_data="check_join"))
+                btns.append(_ibtn(b["text"], get_setting("promo_button_color", "success"), callback_data="check_join"))
         if btns:
             m.row(*btns)
 
@@ -6040,35 +6136,62 @@ def cb_bc_preview(call):
 
 def _bc_render_preview(chat_id):
     st = _state__admin_broadcast.get(chat_id)
-    if not st:
+    if not st or not st.get("text") and not st.get("photo"):
         return
+    cc.safe_delete(chat_id, st["msg_id"])
+    if st.get("sample"):
+        cc.safe_delete(chat_id, st["sample"])
+    st["sample"] = _bc_send(chat_id, st, _bc_build_user_markup(st["rows"])).message_id
 
-    user_markup = _bc_build_user_markup(st["rows"])
-
-    confirm = types.InlineKeyboardMarkup()
-    if user_markup:
-        for row in user_markup.keyboard:
-            confirm.row(*row)
-
-    confirm.row(types.InlineKeyboardButton("✅ تایید و ارسال برای همه", callback_data="bc_confirm"))
-    confirm.row(types.InlineKeyboardButton("🔙 بازگشت", callback_data="bc_manage"))
-
+    color = DC_COLORS.get(get_setting("promo_button_color", "success"), "⚪️ بی‌رنگ")
+    channel = get_setting("promo_channel", "")
     count = _bc_users_count()
-    eta = _fmt_duration(count * 0.04)
+    m = types.InlineKeyboardMarkup()
+    m.row(types.InlineKeyboardButton(f"👥 ارسال به کاربران ({count})", callback_data="bc_confirm"))
+    m.row(types.InlineKeyboardButton(f"📣 ارسال به کانال {channel}", callback_data="bc_channel"))
+    m.row(types.InlineKeyboardButton(f"🎨 رنگ دکمه: {color}", callback_data="bc_color"),
+          types.InlineKeyboardButton("✏️ تغییر کانال", callback_data="bc_chset"))
+    m.row(types.InlineKeyboardButton("🔙 بازگشت", callback_data="bc_manage"),
+          types.InlineKeyboardButton("🏠 منوی اصلی", callback_data="bc_cancel"))
+    st["msg_id"] = bot.send_message(
+        chat_id, f"👆 <b>پیش‌نمایش</b>\nزمان تقریبی ارسال: {_fmt_duration(count * 0.04)}",
+        reply_markup=m, parse_mode="HTML").message_id
 
-    text = (
-        "👁 <b>پیش‌نمایش نهایی</b>\n\n"
-        f"{html.escape(st['text'] or '')}\n\n"
-        f"👥 گیرنده‌ها: {count} نفر\n"
-        f"⏱ زمان تقریبی ارسال: {eta}\n\n"
-        "این دقیقاً همون چیزیه که کاربرا می‌بینن. ارسال بشه؟"
-    )
 
-    try:
-        bot.edit_message_text(text, chat_id, st["msg_id"], reply_markup=confirm, parse_mode="HTML")
-    except Exception:
-        pass
+def _bc_channel_received(message):
+    chat_id = message.chat.id
+    text = (message.text or "").strip()
+    _safe_delete(message)
+    if text and not text.startswith("/"):
+        set_setting("promo_channel",
+                    text if text.startswith(("@", "-100")) else "@" + text.split("/")[-1])
+        _bc_render_preview(chat_id)
 
+
+@bot.callback_query_handler(func=lambda c: c.data in ("bc_channel", "bc_chset", "bc_color"))
+@admin_only_call
+def cb_bc_channel(call):
+    if not _check_state(call, "bc"):
+        return
+    chat_id = call.message.chat.id
+    st = _state__admin_broadcast[chat_id]
+    bot.answer_callback_query(call.id)
+    bot.clear_step_handler_by_chat_id(chat_id)
+    if call.data == "bc_color":
+        colors = list(DC_COLORS)
+        now_color = get_setting("promo_button_color", "success")
+        index = colors.index(now_color) if now_color in colors else 0
+        set_setting("promo_button_color", colors[(index + 1) % len(colors)])
+        _bc_render_preview(chat_id)
+    elif call.data == "bc_chset" or not get_setting("promo_channel", ""):
+        bot.send_message(chat_id, "📣 آیدی کانال رو بفرست (مثلاً @mychannel). ربات باید ادمین کانال باشه.")
+        bot.register_next_step_handler_by_chat_id(chat_id, _bc_channel_received)
+    else:
+        try:
+            _bc_send(get_setting("promo_channel", ""), st, _bc_channel_markup(st["rows"]))
+            bot.send_message(chat_id, "✅ تو کانال ارسال شد.")
+        except Exception as e:
+            bot.send_message(chat_id, f"❌ ارسال نشد. ربات ادمین کانال هست؟\n{str(e)[:150]}", parse_mode="")
 
 def _bc_render_broadcast_item(chat_id, message_id, bcid, rec, just_sent=False):
     remaining = len(rec.get("recipients") or [])
@@ -6088,7 +6211,7 @@ def _bc_render_broadcast_item(chat_id, message_id, bcid, rec, just_sent=False):
     try:
         bot.edit_message_text(
             f"{title}\n\n"
-            f"{html.escape(rec.get('text') or '')}\n\n"
+            f"{rec.get('text') or ''}\n\n"
             f"📅 {rec.get('ts', '')}\n"
             f"موفق: {rec.get('sent', 0)} | ناموفق: {rec.get('failed', 0)}\n"
             f"{status}",
@@ -6117,7 +6240,7 @@ def cb_bc_confirm(call):
 
     for user in users:
         try:
-            msg = bot.send_message(user["telegram_id"], st["text"], reply_markup=user_markup)
+            msg = _bc_send(user["telegram_id"], st, user_markup)
             recipients.append((user["telegram_id"], msg.message_id))
             sent += 1
             time.sleep(0.04)
@@ -6127,7 +6250,7 @@ def cb_bc_confirm(call):
     bcid = _hist_add(st["text"], recipients, sent, failed)
     _bc_render_broadcast_item(chat_id, st["msg_id"], bcid, _hist_get(bcid), just_sent=True)
 
-    st["text"] = None
+    st["text"], st["photo"], st["sample"] = None, None, None
     st["rows"] = [[]]
     bot.clear_step_handler_by_chat_id(chat_id)
 
